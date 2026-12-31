@@ -5,8 +5,8 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use pi_ext_sdk::{Error, Result, bail};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCRUBBED_ENV: &[&str] = &[
@@ -76,23 +76,55 @@ pub async fn git_output_within(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    let mut child = command.spawn()?;
+    let stdin = child.stdin.take();
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let run = async {
-        let mut child = command.spawn()?;
-        let stdin = child.stdin.take();
         let write = async move {
             if let (Some(input), Some(mut stdin)) = (input, stdin) {
                 stdin.write_all(input).await?;
             }
             Ok::<_, std::io::Error>(())
         };
-        let (written, output) = tokio::join!(write, child.wait_with_output());
-        written?;
-        output
+        let (_, stdout, stderr, status) =
+            tokio::try_join!(write, read_all(stdout), read_all(stderr), child.wait())?;
+        Ok::<_, std::io::Error>(Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
     match tokio::time::timeout(limit, run).await {
         Ok(output) => Ok(Some(output?)),
-        Err(_) => Ok(None),
+        Err(_) => {
+            stop(&mut child).await;
+            Ok(None)
+        }
     }
+}
+
+async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+/// Ends git and waits for it, so that its lock files can be removed. On Windows, `git.exe` starts
+/// the real git as a child that would keep them open.
+async fn stop(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(id) = child.id() {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &id.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 #[cfg(test)]
