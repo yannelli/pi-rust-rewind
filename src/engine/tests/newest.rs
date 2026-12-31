@@ -190,7 +190,8 @@ fn settle(world: &World, session: &SessionKey, choice: Choice) -> bool {
 #[test]
 fn a_crash_at_any_step_keeps_the_rule() {
     let steps = steps_of_a_restore();
-    assert!(steps > 12, "{steps}");
+    // Without an atomic exchange there are fewer.
+    assert!(steps > 8, "{steps}");
     for step in 0..steps {
         for choice in [Choice::Finish, Choice::Undo, Choice::Keep] {
             for (has_newest, is_elsewhere) in
@@ -290,5 +291,41 @@ fn a_crash_while_a_restore_is_finished_keeps_them() {
             assert!(settle(&world, &world.session, Choice::Finish));
         }
         assert_eq!(world.newest(), Some(then), "step {step}");
+    }
+}
+
+/// A restore fails at one step, and pi dies at any step of the way back.
+#[test]
+fn a_crash_while_a_restore_rolls_back_keeps_the_rule() {
+    let steps = steps_of_a_restore();
+    for failed in [1, 2, steps / 2, steps - 2] {
+        for crash in failed + 1.. {
+            let (mut world, [one, ..]) = world();
+            let before = world.files();
+            let count = AtomicUsize::new(0);
+            let is_reached = Arc::new(AtomicUsize::new(0));
+            let reached = is_reached.clone();
+            world.engine.hook = Some(Box::new(move || {
+                let now = count.fetch_add(1, Ordering::SeqCst);
+                if now >= crash {
+                    reached.store(1, Ordering::SeqCst);
+                }
+                match now == failed || now >= crash {
+                    true => Err(io::Error::other("stopped")),
+                    false => Ok(()),
+                }
+            }));
+            try_restore(&world, one);
+            let world = world.reopen(&coverage());
+            if world.engine.unfinished().unwrap().is_some() {
+                assert!(settle(&world, &world.session, Choice::Undo));
+            }
+            let context = format!("failed at {failed}, crash at {crash}");
+            assert_eq!((world.files(), world.newest()), (before, None), "{context}");
+            assert_next_restore(&world, one, &context);
+            if is_reached.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
     }
 }

@@ -157,6 +157,29 @@ async fn a_run_that_changes_files_ends_them() {
     pi.finish().await;
 }
 
+/// A message during the run splits it. The second part changes the file back, but both parts
+/// have checkpoints, which are newer.
+#[tokio::test]
+async fn a_run_that_changes_a_file_back_ends_them() {
+    let mut pi = six_turns(|_| {}).await;
+    pi.files_only("turn 3").await;
+    pi.files_only("turn 1").await;
+    let turns = pi.turns().len();
+    pi.event("agent_start", json!({})).await;
+    pi.say("change it");
+    pi.tool("bash").await;
+    pi.write("a", "changed");
+    let steer = json!({ "text": "x", "source": "rpc", "streamingBehavior": "steer" });
+    pi.event("input", steer).await;
+    pi.say("change it back");
+    pi.tool("bash").await;
+    pi.write("a", "0");
+    pi.event("agent_end", json!({ "messages": [] })).await;
+    assert_eq!(pi.turns().len(), turns + 2);
+    assert!(!pi.offers_newest().await);
+    pi.finish().await;
+}
+
 /// pi dies while a tool works, so the run leaves no checkpoint.
 #[tokio::test]
 async fn a_run_that_was_killed_counts_by_what_it_changed() {
