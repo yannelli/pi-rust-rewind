@@ -151,18 +151,17 @@ impl History {
     }
 
     /// The entries below `id` on every branch, in the order of the session file.
-    fn below(&self, id: &str) -> Vec<&Entry> {
+    fn below<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Entry> {
         let mut known: HashSet<&str> = HashSet::from([id]);
-        let mut below = Vec::new();
-        for entry in &self.entries {
+        self.entries.iter().filter(move |entry| {
             // An entry always comes after its parent.
             let parent = entry.parent.as_deref();
-            if parent.is_some_and(|parent| known.contains(parent)) {
+            let below = parent.is_some_and(|parent| known.contains(parent));
+            if below {
                 known.insert(&entry.id);
-                below.push(entry);
             }
-        }
-        below
+            below
+        })
     }
 
     /// The branch that goes through `id` to the newest entry below it.
@@ -173,7 +172,7 @@ impl History {
 
     /// The state before the first run below `id`, on any branch, that changed files.
     fn files_below(&self, id: &str) -> Option<&Source> {
-        let users = self.below(id).into_iter().filter(|e| e.user.is_some());
+        let users = self.below(id).filter(|e| e.user.is_some());
         let mut first = users.filter_map(|user| self.checkpoints.get(&user.id)?.first());
         first.find_map(|checkpoint| checkpoint.before.as_ref())
     }

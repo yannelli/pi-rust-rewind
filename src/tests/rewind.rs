@@ -140,19 +140,25 @@ async fn equal_messages_are_different_options() {
     let mut pi = Pi::new().await;
     pi.write("a", "0");
     pi.start("startup").await;
-    for n in 1..=3 {
-        pi.turn("again", |pi| pi.write("a", &n.to_string())).await;
-    }
-    pi.rewind([Answer::Dismiss]).await;
-    let options = pi.options(0).to_vec();
-    assert!(
-        options[1].ends_with(" #2") && options[2].ends_with(" #3"),
-        "{options:?}"
-    );
-    let third: &'static str = Box::leak(options[2].clone().into_boxed_str());
-    pi.rewind([Answer::Pick(third), Answer::Pick("Files only")])
+    pi.turn("again\none", |pi| pi.write("a", "1")).await;
+    let after_first = pi.leaf.clone();
+    pi.turn("again\ntwo", |pi| pi.write("a", "2")).await;
+    pi.turn("again\nthree", |pi| pi.write("a", "3")).await;
+
+    const FIRST: &str = "again (just now, 1 file: a)";
+    const SECOND: &str = "again (just now, 1 file: a) #2";
+    const THIRD: &str = "again (just now, 1 file: a) #3";
+    pi.rewind([Answer::Pick(THIRD), Answer::Pick("Files only")])
         .await;
+    assert_eq!(pi.options(1), [FIRST, SECOND, THIRD]);
     assert_eq!(pi.read("a").as_deref(), Some("0"));
+
+    pi.rewind([Answer::Pick(SECOND), Answer::Pick("Files and chat")])
+        .await;
+    assert!(pi.options(1)[0].starts_with("Undo the last file restore"));
+    assert_eq!(pi.read("a").as_deref(), Some("1"));
+    assert_eq!(pi.leaf, after_first);
+    assert_eq!(pi.editor.as_deref(), Some("again\ntwo"));
     pi.finish().await;
 }
 

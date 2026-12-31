@@ -1,5 +1,7 @@
 //! The words that people read.
 
+use std::collections::HashMap;
+
 use pi_ext_sdk::style;
 
 use crate::engine::path::RelPath;
@@ -102,14 +104,21 @@ fn one_line(text: &str) -> String {
 
 /// Makes the options of a dialog different, because pi answers with the text.
 pub fn number_equal(options: &mut [String]) {
-    for at in 1..options.len() {
-        let (before, rest) = options.split_at_mut(at);
-        let mut number = 2;
-        let base = rest[0].clone();
-        while before.contains(&rest[0]) {
-            rest[0] = format!("{base} #{number}");
-            number += 1;
+    // Every label, even a generated one, can be the base of a later duplicate.
+    let mut next: HashMap<&str, usize> = HashMap::with_capacity(options.len());
+    for option in options {
+        if let Some((&base, &start)) = next.get_key_value(option.as_str()) {
+            let mut number = start;
+            loop {
+                *option = format!("{base} #{number}");
+                number += 1;
+                if !next.contains_key(option.as_str()) {
+                    break;
+                }
+            }
+            next.insert(base, number);
         }
+        next.insert(option, 2);
     }
 }
 
@@ -190,6 +199,39 @@ mod tests {
         let mut options = ["a", "b", "a", "a"].map(str::to_owned);
         number_equal(&mut options);
         assert_eq!(options, ["a", "b", "a #2", "a #3"]);
+    }
+
+    #[test]
+    fn numbering_skips_used_suffixes_and_numbers_them_in_turn() {
+        let mut options = [
+            "a", "a #2", "a", "a #3", "a #2 #2", "a #2", "a #3", "a", "a #2 #2",
+        ]
+        .map(str::to_owned);
+        number_equal(&mut options);
+        assert_eq!(
+            options,
+            [
+                "a",
+                "a #2",
+                "a #3",
+                "a #3 #2",
+                "a #2 #2",
+                "a #2 #3",
+                "a #3 #3",
+                "a #4",
+                "a #2 #2 #2",
+            ]
+        );
+    }
+
+    #[test]
+    fn many_equal_options_keep_their_order() {
+        let mut options = vec!["again".to_owned(); 10_000];
+        number_equal(&mut options);
+        assert_eq!(options[0], "again");
+        for (at, option) in options.iter().enumerate().skip(1) {
+            assert_eq!(option, &format!("again #{}", at + 1));
+        }
     }
 
     #[test]

@@ -75,6 +75,35 @@ fn old_new_and_unknown_entries() {
 }
 
 #[test]
+fn files_below_use_the_first_eligible_message_across_forks() {
+    let old = |id: &str, user: &str, before: Option<&str>| {
+        json!({ "type": "custom", "id": id, "parentId": user, "customType": "pi-checkpoint",
+            "data": { "v": 2, "kind": "checkpoint", "userEntryId": user, "beforeCommit": before } })
+    };
+    let history = History::new(&[
+        user("question", ""),
+        user("missing", "question"),
+        old("old1", "missing", None),
+        turn("retry", "old1", "missing", "retry", "after"),
+        user("first", "retry"),
+        old("old2", "first", Some("original")),
+        user("later", "question"),
+        turn("c", "later", "later", "later", "after"),
+        user("current", "question"),
+    ]);
+    let newest = Newest::new(ObjectId::of(b"latest"), 5);
+    let branch = history.branch_to("current");
+    assert_eq!(
+        branch.files_or_newest("question", Some(&newest)),
+        Some(Source::Commit("original".into()))
+    );
+    assert_eq!(
+        branch.files_or_newest("current", Some(&newest)),
+        Some(snapshot("latest"))
+    );
+}
+
+#[test]
 fn a_loop_in_the_entries_ends() {
     let history = History::new(&[user("u1", "u2"), user("u2", "u1")]);
     assert!(history.branch_to("u1").user_messages().count() <= 2);

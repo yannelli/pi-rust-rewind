@@ -115,20 +115,26 @@ impl Session {
     }
 
     async fn pick(&self) -> Result<Option<Pick>> {
-        let branch = self.host.branch(None).await?;
-        let leaf = branch.last().and_then(|entry| entry.get("id")?.as_str());
+        let leaf = self
+            .host
+            .branch(None)
+            .await?
+            .last()
+            .and_then(|entry| entry.get("id")?.as_str())
+            .unwrap_or_default()
+            .to_owned();
         let history = self.history().await?;
-        let branch = history.branch_to(leaf.unwrap_or_default());
+        let branch = history.branch_to(&leaf);
         let (now, width) = (now_millis(), self.width());
 
-        let mut picks = Vec::new();
+        let mut restores = Vec::new();
         let mut options = Vec::new();
         let last = self.last_restore().await;
         let newest = self.busy(async { Ok(self.newest().await) }).await?;
         if let Some(last) = &last {
             let age = text::age(last.at, now);
             options.push(format!("Undo the last file restore ({age})"));
-            picks.push(Pick::LastRestore(last.undo));
+            restores.push(Pick::LastRestore(last.undo));
         }
         if let Some(newest) = &newest
             && self.is_out_of_reach(newest, last.as_ref()).await?
@@ -137,17 +143,13 @@ impl Session {
             options.push(format!(
                 "The newest files, from before you restored older ones ({age})"
             ));
-            picks.push(Pick::Newest(newest.files));
+            restores.push(Pick::Newest(newest.files));
         }
         for message in branch.user_messages().rev() {
             let checkpoints = branch.checkpoints(&message.id);
             options.push(text::message_option(message, checkpoints, now, width));
-            picks.push(Pick::Message {
-                message: message.clone(),
-                files: branch.files_or_newest(&message.id, newest.as_ref()),
-            });
         }
-        if picks.is_empty() {
+        if options.is_empty() {
             self.host
                 .notify_info("This session has no message to go back to.")
                 .await?;
@@ -157,7 +159,17 @@ impl Session {
         let title = "Go back to the moment before which message?";
         let choice = self.host.select(title, &options).await?;
         let at = choice.and_then(|choice| options.iter().position(|option| *option == choice));
-        Ok(at.map(|at| picks.swap_remove(at)))
+        let Some(at) = at else { return Ok(None) };
+        if at < restores.len() {
+            return Ok(Some(restores.swap_remove(at)));
+        }
+
+        // Finding the files can walk every branch. Do it only for the selected message.
+        let message = branch.user_messages().rev().nth(at - restores.len());
+        Ok(message.map(|message| Pick::Message {
+            message: message.clone(),
+            files: branch.files_or_newest(&message.id, newest.as_ref()),
+        }))
     }
 
     fn width(&self) -> usize {
