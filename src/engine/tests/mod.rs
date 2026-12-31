@@ -5,6 +5,7 @@ mod cleanups;
 mod coverage;
 mod failures;
 mod kills;
+mod locks;
 mod random;
 mod restores;
 mod safety;

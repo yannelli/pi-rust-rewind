@@ -10,6 +10,7 @@ mod turns;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pi_ext_e2e::TempDir;
 use pi_ext_sdk::prelude::*;
@@ -18,6 +19,9 @@ use pi_ext_sdk::test_util::TestHost;
 use crate::engine::journal::{JournalFiles, WorkspaceLock};
 use crate::engine::workspace;
 use crate::history::ENTRY_TYPE;
+
+/// How long the extension can be silent.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// How a dialog is answered.
 pub enum Answer {
@@ -45,6 +49,8 @@ pub struct Pi {
     pub dialogs: Vec<(String, Vec<String>)>,
     pub editor: Option<String>,
     pub statuses: Vec<Value>,
+    /// Released when the extension sets a status.
+    pub until_status: Option<WorkspaceLock>,
     /// How often the extension read the whole branch.
     pub branch_reads: usize,
     pub ayu: Value,
@@ -79,6 +85,7 @@ impl Pi {
             dialogs: Vec::new(),
             editor: None,
             statuses: Vec::new(),
+            until_status: None,
             branch_reads: 0,
             ayu: Value::Null,
             has_ui: true,
@@ -192,9 +199,23 @@ impl Pi {
         self.replies.contains_key(&id)
     }
 
+    /// Waits longer than [`TestHost::recv`] does, for slow machines.
+    async fn recv(&mut self) -> Value {
+        for _ in 0..LIMIT.as_secs() {
+            let wait = tokio::time::timeout(Duration::from_secs(1), self.host.recv());
+            if let Ok(message) = wait.await {
+                return message;
+            }
+        }
+        panic!(
+            "the extension sent nothing for {LIMIT:?}; statuses: {:?}, dialogs: {:?}",
+            self.statuses, self.dialogs
+        );
+    }
+
     /// Handles one message of the extension.
     pub async fn pump(&mut self) {
-        let message = self.host.recv().await;
+        let message = self.recv().await;
         let Some(method) = message["method"].as_str() else {
             let id = message["id"].as_u64().unwrap();
             self.replies.insert(id, message);
@@ -320,7 +341,9 @@ impl Pi {
     pub fn block_snapshots(&self) -> WorkspaceLock {
         let workspace = self.path("").canonicalize().unwrap();
         let files = JournalFiles::new(&self.store(), &workspace::key(&workspace)).unwrap();
-        files.own().unwrap().unwrap()
+        let lock = files.own().unwrap().expect("the lock is free");
+        assert!(lock.is_held(), "this file system has no locks");
+        lock
     }
 
     /// The options of the last dialog but `back` ones.

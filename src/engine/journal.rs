@@ -43,6 +43,14 @@ pub struct JournalFiles {
 /// a restore, and a journal without an owner is from a dead process.
 pub struct WorkspaceLock(#[allow(dead_code)] Option<File>);
 
+#[cfg(test)]
+impl WorkspaceLock {
+    /// False on a file system without locks.
+    pub fn is_held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 pub fn dir(store: &Path) -> PathBuf {
     store.join("restores")
 }

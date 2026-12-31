@@ -327,17 +327,16 @@ async fn an_unreadable_record_of_a_restore_can_be_dropped() {
     pi.finish().await;
 }
 
-/// Another process restores in the same workspace for a moment.
+/// A restore in another process holds the lock until the status shows.
 #[tokio::test]
 async fn slow_work_shows_a_status() {
     let (mut pi, ..) = two_turns().await;
-    let lock = pi.block_snapshots();
-    let free = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        drop(lock);
-    });
+    pi.until_status = Some(pi.block_snapshots());
     pi.rewind([Answer::Pick("first"), Answer::Dismiss]).await;
-    free.await.unwrap();
+    assert!(
+        pi.until_status.is_none(),
+        "the lock did not block: /rewind compared the files while it was held"
+    );
     assert_eq!(pi.statuses, [json!("Reading files…"), Value::Null]);
     pi.finish().await;
 }

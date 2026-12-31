@@ -25,6 +25,7 @@ impl Pi {
                 Value::Null
             }
             "ui.setStatus" => {
+                self.until_status = None;
                 self.statuses.push(params["text"].clone());
                 Value::Null
             }
