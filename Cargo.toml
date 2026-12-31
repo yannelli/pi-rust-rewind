@@ -1,9 +1,10 @@
 [package]
 name = "pi-rust-rewind"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
+# std::fs::File locks
 rust-version = "1.89"
-description = "Per-turn git checkpoints and /rewind for the pi-rust coding agent"
+description = "Per-turn file checkpoints and /rewind for the pi-rust coding agent"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/yannelli/pi-rust-rewind"
 readme = "README.md"
@@ -16,15 +17,29 @@ path = "src/main.rs"
 [lib]
 name = "pi_rust_rewind"
 path = "src/lib.rs"
+doctest = false
+
+[features]
+# Runs the Windows file access on other systems, for tests.
+portable-dir = []
 
 [dependencies]
-pi-ext-sdk = { git = "https://github.com/yannelli/pi-rust-extensions", tag = "v0.5.60" }
+pi-ext-sdk = { git = "https://github.com/yannelli/pi-rust-extensions", tag = "v0.5.58" }
+ignore = "0.4.35"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["full"] }
+sha2 = "0.11.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+# Directory handles that never follow a symlink. A restore must not leave the workspace when
+# another program swaps a directory for a link, and std has no openat or renameat.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
-pi-ext-e2e = { git = "https://github.com/yannelli/pi-rust-extensions", tag = "v0.5.60" }
+pi-ext-e2e = { git = "https://github.com/yannelli/pi-rust-extensions", tag = "v0.5.58" }
+pi-ext-sdk = { git = "https://github.com/yannelli/pi-rust-extensions", tag = "v0.5.58", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

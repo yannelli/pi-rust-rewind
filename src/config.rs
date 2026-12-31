@@ -1,225 +1,300 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+//! Settings: the `ayu` object in pi's settings, `<agentDir>/ext/rewind.json`, and
+//! `<cwd>/.pi/ext/rewind.json`. A later layer wins for each key.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pi_ext_sdk::Host;
-use pi_ext_sdk::json::merge_patch;
-use serde_json::{Value, json};
+use pi_ext_sdk::{Host, paths};
+use serde_json::{Map, Value};
 
-pub use crate::excludes::DEFAULT_EXCLUDE_PATTERNS;
+use crate::NAME;
 
-pub const DEFAULT_STAGE_BUDGET: Duration = Duration::from_secs(10);
-pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const SETTINGS_KEY: &str = "ayu";
+const MEGABYTE: f64 = 1024.0 * 1024.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreOnTree {
+/// What to do with the files when the user moves in the session tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeMode {
     Ask,
-    Never,
     Always,
+    Never,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub restore_on_tree: TreeMode,
     pub enabled: bool,
     pub auto_checkpoint: bool,
+    pub restore_on_resume: bool,
     pub restore_on_fork: bool,
     pub restore_on_clone: bool,
-    pub restore_on_resume: bool,
-    pub restore_on_tree: RestoreOnTree,
-    /// Defaults, then user `exclude`, then `include` as `!pattern` lines.
     pub exclude: Vec<String>,
-    pub max_file_bytes: Option<u64>,
-    /// How long a turn waits for its pre-turn snapshot before it runs without one.
+    pub include: Vec<String>,
+    pub max_file_bytes: u64,
     pub stage_budget: Duration,
-    /// How long git may take to store one batch of files.
     pub git_timeout: Duration,
 }
 
 impl Default for Config {
-    fn default() -> Self {
-        Self::from_value(&json!({}))
+    fn default() -> Config {
+        Config {
+            restore_on_tree: TreeMode::Ask,
+            enabled: true,
+            auto_checkpoint: true,
+            restore_on_resume: false,
+            restore_on_fork: false,
+            restore_on_clone: false,
+            exclude: Vec::new(),
+            include: Vec::new(),
+            max_file_bytes: 256 * 1024 * 1024,
+            stage_budget: Duration::from_secs(10),
+            git_timeout: Duration::from_secs(120),
+        }
     }
 }
 
-impl Config {
-    /// Reads the `ayu` tree shape: `{ "rewind": {...}, "checkpoint": {...} }`.
-    pub fn from_value(ayu: &Value) -> Self {
-        let checkpoint = &ayu["checkpoint"];
-        let flag = |key: &str, default: bool| checkpoint[key].as_bool().unwrap_or(default);
-        let strings = |key: &str| -> Vec<String> {
-            checkpoint[key]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default()
+/// One source of settings.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    /// For warnings.
+    pub name: String,
+    pub value: Value,
+    pub scope: Scope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything applies.
+    Full,
+    /// From a project that pi does not trust. It must not change files on its own.
+    Untrusted,
+    /// The keys that [`Scope::Untrusted`] leaves out, from the user's own file.
+    OnlyRestores,
+}
+
+/// Sets one field from a JSON value, or tells what the value should be.
+type Set = fn(&mut Config, &Value) -> Result<(), &'static str>;
+
+const KEYS: [(&str, &str, Set); 11] = [
+    ("rewind", "restoreOnTree", |config, value| {
+        config.restore_on_tree = match value.as_str() {
+            Some("ask") => TreeMode::Ask,
+            Some("always") => TreeMode::Always,
+            Some("never") => TreeMode::Never,
+            _ => return Err("\"ask\", \"always\", or \"never\""),
         };
-        let mut exclude: Vec<String> = DEFAULT_EXCLUDE_PATTERNS
-            .iter()
-            .map(|pattern| pattern.to_string())
-            .collect();
-        exclude.extend(strings("exclude"));
-        exclude.extend(strings("include").into_iter().map(|pattern| {
-            if pattern.starts_with('!') {
-                pattern
-            } else {
-                format!("!{pattern}")
-            }
-        }));
-        let max_file_bytes = checkpoint["maxFileMB"]
+        Ok(())
+    }),
+    ("checkpoint", "enabled", |config, value| {
+        flag(&mut config.enabled, value)
+    }),
+    ("checkpoint", "autoCheckpoint", |config, value| {
+        flag(&mut config.auto_checkpoint, value)
+    }),
+    ("checkpoint", "restoreOnResume", |config, value| {
+        flag(&mut config.restore_on_resume, value)
+    }),
+    ("checkpoint", "restoreOnFork", |config, value| {
+        flag(&mut config.restore_on_fork, value)
+    }),
+    ("checkpoint", "restoreOnClone", |config, value| {
+        flag(&mut config.restore_on_clone, value)
+    }),
+    ("checkpoint", "exclude", |config, value| {
+        patterns(&mut config.exclude, value)
+    }),
+    ("checkpoint", "include", |config, value| {
+        patterns(&mut config.include, value)
+    }),
+    ("checkpoint", "maxFileMB", |config, value| {
+        let size = value.as_f64().filter(|size| *size > 0.0);
+        config.max_file_bytes = (size.ok_or("a number above 0")? * MEGABYTE) as u64;
+        Ok(())
+    }),
+    ("checkpoint", "stageBudgetSeconds", |config, value| {
+        let budget = value
             .as_f64()
-            .filter(|mb| mb.is_finite() && *mb > 0.0)
-            .map(|mb| (mb * 1024.0 * 1024.0) as u64);
-        let stage_budget =
-            seconds(&checkpoint["stageBudgetSeconds"]).unwrap_or(DEFAULT_STAGE_BUDGET);
-        let git_timeout = seconds(&checkpoint["gitTimeoutSeconds"]).unwrap_or(DEFAULT_GIT_TIMEOUT);
-        let restore_on_tree = match ayu["rewind"]["restoreOnTree"].as_str() {
-            Some("never") => RestoreOnTree::Never,
-            Some("always") => RestoreOnTree::Always,
-            _ => RestoreOnTree::Ask,
-        };
-        Self {
-            enabled: flag("enabled", true),
-            auto_checkpoint: flag("autoCheckpoint", true),
-            restore_on_fork: flag("restoreOnFork", false),
-            restore_on_clone: flag("restoreOnClone", false),
-            restore_on_resume: flag("restoreOnResume", false),
-            restore_on_tree,
-            exclude,
-            max_file_bytes,
-            stage_budget,
-            git_timeout,
+            .and_then(|n| Duration::try_from_secs_f64(n).ok());
+        config.stage_budget = budget.ok_or("a number of seconds")?;
+        Ok(())
+    }),
+    ("checkpoint", "gitTimeoutSeconds", |config, value| {
+        let limit = value
+            .as_f64()
+            .and_then(|n| Duration::try_from_secs_f64(n).ok());
+        let limit = limit.filter(|limit| !limit.is_zero());
+        config.git_timeout = limit.ok_or("a number of seconds above 0")?;
+        Ok(())
+    }),
+];
+
+fn flag(target: &mut bool, value: &Value) -> Result<(), &'static str> {
+    *target = value.as_bool().ok_or("true or false")?;
+    Ok(())
+}
+
+fn patterns(target: &mut Vec<String>, value: &Value) -> Result<(), &'static str> {
+    let text = |item: &Value| item.as_str().map(str::to_owned);
+    let list = value.as_array();
+    let list = list.and_then(|items| items.iter().map(text).collect());
+    *target = list.ok_or("a list of patterns")?;
+    Ok(())
+}
+
+/// Whether the setting lets a project change files without a question.
+fn restores_alone(key: &str, value: &Value) -> bool {
+    match key {
+        "restoreOnResume" | "restoreOnFork" | "restoreOnClone" => *value != Value::Bool(false),
+        "restoreOnTree" => value == "always",
+        _ => false,
+    }
+}
+
+/// Applies the layers in order. Returns the settings and the warnings.
+pub fn merge(layers: &[Layer]) -> (Config, Vec<String>) {
+    let mut config = Config::default();
+    let mut warnings = Vec::new();
+    for layer in layers {
+        for (section, key, set) in KEYS {
+            let Some(value) = layer
+                .value
+                .get(section)
+                .and_then(|section| section.get(key))
+            else {
+                continue;
+            };
+            let name = &layer.name;
+            match (layer.scope, restores_alone(key, value)) {
+                (Scope::Untrusted, true) => {
+                    warnings.push(format!(
+                        "{name}: {section}.{key} is ignored, because you do not trust this project"
+                    ));
+                    continue;
+                }
+                (Scope::OnlyRestores, false) if !is_restore_key(key) => continue,
+                _ => {}
+            }
+            if let Err(expected) = set(&mut config, value) {
+                warnings.push(format!("{name}: {section}.{key} must be {expected}"));
+            }
         }
     }
-
-    pub fn checkpoints_on(&self) -> bool {
-        self.enabled && self.auto_checkpoint
-    }
+    (config, warnings)
 }
 
-/// A positive number of seconds that fits a `Duration`.
-fn seconds(value: &Value) -> Option<Duration> {
-    let seconds = value.as_f64().filter(|seconds| *seconds > 0.0)?;
-    Duration::try_from_secs_f64(seconds).ok()
+fn is_restore_key(key: &str) -> bool {
+    key.starts_with("restoreOn")
 }
 
-/// Later layers win per key; arrays replace.
-pub fn merge_layers(layers: &[Value]) -> Value {
-    let mut merged = json!({});
-    for layer in layers.iter().filter(|layer| layer.is_object()) {
-        merge_patch(&mut merged, &strip_nulls(layer));
-    }
-    merged
-}
-
-fn strip_nulls(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| (k.clone(), strip_nulls(v)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-fn read_json(path: &Path) -> Result<Value, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|err| format!("Ignored malformed {}: {err}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(err) => Err(format!("Cannot read {}: {err}", path.display())),
-    }
-}
-
-/// Drops project keys that restore files on their own when the project is not trusted.
-pub fn untrusted_project(mut layer: Value) -> (Value, bool) {
-    let mut dropped = false;
-    if let Some(checkpoint) = layer["checkpoint"].as_object_mut() {
-        for key in ["restoreOnResume", "restoreOnFork", "restoreOnClone"] {
-            dropped |= checkpoint.remove(key).is_some();
-        }
-    }
-    if layer["rewind"]["restoreOnTree"] == "always"
-        && let Some(rewind) = layer["rewind"].as_object_mut()
-    {
-        dropped |= rewind.remove("restoreOnTree").is_some();
-    }
-    (layer, dropped)
-}
-
-/// Only the restore-trigger keys of `layer`.
-pub fn restore_keys(layer: &Value) -> Value {
-    let mut kept = json!({});
-    for key in ["restoreOnResume", "restoreOnFork", "restoreOnClone"] {
-        if let Some(value) = layer["checkpoint"].get(key) {
-            kept["checkpoint"][key] = value.clone();
-        }
-    }
-    if let Some(value) = layer["rewind"].get("restoreOnTree") {
-        kept["rewind"]["restoreOnTree"] = value.clone();
-    }
-    kept
-}
-
-/// Layers in merge order. Without trust, restore triggers come only from global sources.
-pub fn trusted_layers(
-    merged_settings: Value,
-    global_settings: Value,
-    global: Value,
-    project: Value,
-    project_trusted: bool,
-) -> (Vec<Value>, bool) {
-    if project_trusted {
-        return (vec![merged_settings, global, project], false);
-    }
-    let (settings, settings_dropped) = untrusted_project(merged_settings);
-    let (project, project_dropped) = untrusted_project(project);
-    let layers = vec![settings, restore_keys(&global_settings), global, project];
-    (layers, settings_dropped || project_dropped)
-}
-
-/// pi settings `ayu`, then `<agentDir>/ext/rewind.json`, then `<cwd>/.pi/ext/rewind.json`.
-/// Returns the config and messages to show the user.
-pub async fn load(host: &Host, project_trusted: bool) -> (Config, Vec<String>) {
-    let mut notes = Vec::new();
-    let settings = host
-        .settings::<Value>("ayu")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(Value::Null);
-    let mut layer = |path: &Path| {
-        read_json(path).unwrap_or_else(|note| {
-            notes.push(note);
-            Value::Null
-        })
-    };
-    let global_settings = if project_trusted {
-        Value::Null
+/// Reads all layers. `trusted`: pi trusts the project.
+pub async fn load(host: &Host, cwd: &Path, trusted: bool) -> (Config, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut layers = Vec::new();
+    let settings_file = host.agent_dir().join("settings.json");
+    let project_settings = paths::project_path(cwd, ".pi/settings.json");
+    let scope = if trusted {
+        Scope::Full
     } else {
-        layer(&host.agent_dir().join("settings.json"))["ayu"].clone()
+        Scope::Untrusted
     };
-    let global = layer(&host.agent_dir().join("ext").join("rewind.json"));
-    let project = layer(&host.project_file("ext/rewind.json"));
-    let (layers, dropped) =
-        trusted_layers(settings, global_settings, global, project, project_trusted);
-    if dropped {
-        notes.push(
-            "Ignored project restore settings (restoreOnResume, restoreOnFork, restoreOnClone, \
-             restoreOnTree \"always\"): the project is not trusted."
-                .to_string(),
-        );
+
+    match host.settings::<Value>(SETTINGS_KEY).await {
+        Ok(Some(value)) => layers.push(Layer {
+            name: format!("\"{SETTINGS_KEY}\" in pi's settings"),
+            value: if trusted {
+                value
+            } else {
+                without_restores(value)
+            },
+            scope: Scope::Full,
+        }),
+        Ok(None) => {}
+        Err(err) => warnings.push(format!("pi's settings cannot be read: {}", err.message())),
     }
-    (Config::from_value(&merge_layers(&layers)), notes)
+    if !trusted {
+        // pi's answer can mix the project's keys with the user's, so these come from the files.
+        let part = |file: &Path, scope: Scope| {
+            let value = read_object(file).ok().flatten()?.remove(SETTINGS_KEY)?;
+            let name = file.display().to_string();
+            Some(Layer { name, value, scope })
+        };
+        layers.extend(part(&settings_file, Scope::OnlyRestores));
+        let project = part(&project_settings, Scope::Untrusted);
+        layers.extend(project.map(|layer| Layer {
+            value: only_restores(layer.value),
+            ..layer
+        }));
+    }
+
+    let own = host.agent_dir().join("ext").join(format!("{NAME}.json"));
+    let project = paths::project_ext_config(cwd, NAME);
+    for (file, scope) in [(own, Scope::Full), (project, scope)] {
+        match read_object(&file) {
+            Ok(Some(value)) => layers.push(Layer {
+                name: file.display().to_string(),
+                value: Value::Object(value),
+                scope,
+            }),
+            Ok(None) => {}
+            Err(cause) => warnings.push(format!("{} is ignored: {cause}", file.display())),
+        }
+    }
+    let (config, more) = merge(&layers);
+    warnings.extend(more);
+    (config, warnings)
+}
+
+fn without_restores(value: Value) -> Value {
+    retain(value, |key| !is_restore_key(key))
+}
+
+fn only_restores(value: Value) -> Value {
+    retain(value, is_restore_key)
+}
+
+fn retain(mut value: Value, keep: impl Fn(&str) -> bool) -> Value {
+    let sections = value.as_object_mut().into_iter().flat_map(Map::values_mut);
+    for section in sections.filter_map(Value::as_object_mut) {
+        section.retain(|key, _| keep(key));
+    }
+    value
+}
+
+/// `Ok(None)` when the file does not exist.
+fn read_object(file: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let text = match std::fs::read(file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    match serde_json::from_slice(&text) {
+        Ok(Value::Object(object)) => Ok(Some(object)),
+        Ok(_) => Err("it is not a JSON object".to_owned()),
+        Err(err) => Err(format!("it is not valid JSON ({err})")),
+    }
+}
+
+/// The directories where pi can keep session files, as far as this process can know. An error
+/// means that the settings can name one more.
+pub fn session_dirs(agent_dir: &Path, cwd: &Path) -> io::Result<Vec<PathBuf>> {
+    let settings = read_object(&agent_dir.join("settings.json")).map_err(io::Error::other)?;
+    let from_settings = settings.and_then(|settings| {
+        let dir = settings.get("sessionDir")?.as_str()?;
+        Some(dir.to_owned())
+    });
+    let from_env = match std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+        Err(err @ std::env::VarError::NotUnicode(_)) => return Err(io::Error::other(err)),
+        dir => dir.ok(),
+    };
+    let dirs = [from_env, from_settings].into_iter().flatten();
+    let dirs = dirs.filter(|dir| !dir.is_empty());
+    let dirs = dirs.map(|dir| cwd.join(paths::expand_tilde(&dir)));
+    Ok([agent_dir.join("sessions")]
+        .into_iter()
+        .chain(dirs)
+        .collect())
 }
 
 #[cfg(test)]
-#[path = "config_tests.rs"]
 mod tests;

@@ -3,17 +3,18 @@
 > pi-rust-rewind is an extension for pi-rust, a terminal coding agent written in Rust. It saves a checkpoint of the working directory for each turn of the agent. The `/rewind` command restores the files, the conversation, or both to an earlier turn. It does not write to the project's own Git repository.
 
 - Install: `pi install marketplace:rewind`, or from source with `pi install git:github.com/yannelli/pi-rust-rewind` (needs Rust).
-- Requirements: pi-rust and `git`. The project does not have to be a Git repository. The extension does not run in the original pi.
-- Command `/rewind`: pick an earlier turn, then "Restore code and conversation", "Restore conversation", or "Restore code". Files go back to their state before the prompt of that turn. Restoring the conversation puts the prompt back in the editor.
+- Requirements: pi-rust. The project does not have to be a Git repository, and git is needed only for checkpoints of releases before 0.7.0. The extension does not run in the original pi.
+- Command `/rewind`: choose an earlier message, then "Files and chat", "Files only", or "Chat only". Files go back to their state before the agent worked on that message. When the chat goes back, the text of the message returns to the editor. The command also offers "Undo the last file restore" and "The newest files".
 - `/tree`: moving to another point of the session can restore the files too (`rewind.restoreOnTree`: `ask`, `always`, or `never`; the default is `ask`).
-- Not in checkpoints: files that `.gitignore` ignores, dependencies and caches such as `node_modules`, and nested Git repositories. A restore leaves them unchanged.
+- Not in checkpoints: files that `.gitignore` ignores, dependencies and caches such as `node_modules`, nested Git repositories, and files above 256 MB. A restore leaves them unchanged.
 - Settings: `~/.pi/agent/ext/rewind.json`, and `.pi/ext/rewind.json` for one project.
 - Storage: local, in `~/.pi/agent/ext/rewind`.
-- License: GPL-3.0-or-later. It is a Rust port of `@ayulab/pi-rewind` by ayu and the oh-my-pi contributors.
+- License: GPL-3.0-or-later. The command and its settings follow `@ayulab/pi-rewind` by ayu and the oh-my-pi contributors.
 
 ## Docs
 
-- [README](https://github.com/yannelli/pi-rust-rewind/blob/main/README.md): install, commands, how it works, settings, FAQ
+- [README](https://github.com/yannelli/pi-rust-rewind/blob/main/README.md): install, use, what it covers, settings, storage, limits, FAQ
+- [Design](https://github.com/yannelli/pi-rust-rewind/blob/main/DESIGN.md): snapshots, the store, and the rules for restores
 - [Notice](https://github.com/yannelli/pi-rust-rewind/blob/main/NOTICE): copyright holders
 
 ## Related

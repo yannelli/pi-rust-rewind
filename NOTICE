@@ -1,13 +1,12 @@
 pi-rust-rewind
 Copyright (C) 2026 Ryan Yannelli
 
-This program is a Rust port of @ayulab/pi-rewind 0.4.6 and the
-@ayulab/pi-checkpoint code in it:
+The /rewind command and its settings follow @ayulab/pi-rewind 0.4.6:
 https://github.com/ayu-exorcist/oh-my-pi
 Copyright (C) 2026 @ayulab/oh-my-pi contributors
 
-Ryan Yannelli ported it to Rust on 2026-10-30 and has changed it since then.
-README.md lists the differences, and the git history has each change.
+Version 0.6.0 and the git history before 0.7.0 are a Rust port of that program.
+Since 0.7.0 the program has a new engine, written from DESIGN.md.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software

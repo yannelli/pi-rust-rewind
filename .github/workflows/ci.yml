@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional snapshot engine commit to benchmark against
+        type: string
 
 permissions:
   contents: read
@@ -36,4 +40,32 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked --no-fail-fast
+      - if: inputs.baseline == ''
+        run: cargo test --locked --no-fail-fast
+      - name: Check out the benchmark baseline
+        if: inputs.baseline != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.baseline }}
+          path: baseline
+          persist-credentials: false
+      - name: Check restore and undo
+        shell: bash
+        run: |
+          python=python3
+          bin=pi-rust-rewind
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python=python
+            bin=pi-rust-rewind.exe
+          fi
+          if [[ -d baseline/.git ]]; then
+            cargo build --release --locked --manifest-path baseline/Cargo.toml
+            cargo build --release --locked
+            "$python" scripts/bench.py "target/release/$bin" --baseline "baseline/target/release/$bin" \
+              --rewind --files 4000 --rounds 6
+          else
+            "$python" scripts/bench.py "target/debug/$bin" --rewind --files 128 --rounds 1
+          fi
+      # The file access that Windows uses, with the tests that need Unix.
+      - if: runner.os == 'Linux' && inputs.baseline == ''
+        run: cargo test --locked --no-fail-fast --lib --features portable-dir
