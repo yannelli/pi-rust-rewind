@@ -2,7 +2,7 @@
   <img src="brand/cover.jpg" width="100%" alt="pi-rust-rewind: a cream chevron plate pulled left out of a stack of rust-colored plates, beside yannelli/pi-rust-rewind.">
 </p>
 
-<h1 align="center">pi-rust-rewind: checkpoints and /rewind for the pi-rust coding agent</h1>
+<h1 align="center">pi-rust-rewind: checkpoints for your coding agent</h1>
 
 <p align="center">
   <b>Undo your coding agent's changes.</b> Go back to any earlier turn and restore the files, the conversation, or both.
