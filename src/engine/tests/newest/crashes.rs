@@ -357,3 +357,35 @@ fn a_way_back_without_its_journal_does_not_replace_them() {
         assert_next_restores(&world, [one, two], Some(now), &format!("step {step}"));
     });
 }
+
+/// pi dies in a restore and again in a run after it, whose end nobody noted. The recovery changes
+/// files, so it decides about the run first.
+#[test]
+fn a_killed_run_before_a_recovery_counts_by_what_it_changed() {
+    let steps = steps_of_a_restore(Scene::Away);
+    for choice in [Choice::Finish, Choice::Undo, Choice::Keep] {
+        for is_changing in [false, true] {
+            let (mut world, [one, ..], fixed) = scene(Scene::Away);
+            stop_at(&mut world, steps - 4, true);
+            try_restore(&world, one);
+            let world = world.reopen(&coverage());
+            run(&world, true, |world| {
+                if is_changing {
+                    world.write("later", "by the run");
+                }
+            });
+            let then = world.snapshot();
+            assert!(settle(&world, &world.session, choice));
+            let expected = match (choice, is_changing) {
+                (_, false) => fixed,
+                (Choice::Finish, true) => Some(then),
+                (Choice::Undo | Choice::Keep, true) => None,
+            };
+            assert_eq!(
+                world.newest(),
+                expected,
+                "{choice:?}, changes: {is_changing}"
+            );
+        }
+    }
+}
