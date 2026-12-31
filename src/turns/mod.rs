@@ -76,7 +76,9 @@ impl Session {
         self.turns.reset();
         if !std::mem::replace(&mut state.is_warm, true) {
             tokio::task::spawn_blocking(move || match engine.warm_up() {
-                Ok(()) => save_scan(&engine),
+                Ok(()) => {
+                    save_scan(&engine);
+                }
                 Err(err) => pi_ext_sdk::info!("the first scan failed: {err}"),
             });
         }
@@ -189,8 +191,12 @@ impl Session {
     }
 
     pub async fn shut_down(self: &Arc<Session>) {
-        self.end_run(self.config.stage_budget.min(SHUTDOWN_LIMIT))
-            .await;
+        let limit = self.config.stage_budget.min(SHUTDOWN_LIMIT);
+        let deadline = Instant::now() + limit;
+        self.end_run(limit).await;
+        if Instant::now() < deadline {
+            let _ = timeout_at(deadline, self.with_engine(save_scan)).await;
+        }
     }
 
     /// Waits until the checkpoint of the last turn is in the session. A checkpoint that takes

@@ -4,8 +4,9 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::engine::Engine;
+use crate::engine::id::ObjectId;
 use crate::engine::rules::Coverage;
+use crate::engine::{Engine, scans_dir};
 
 fn budget(seconds: f64) -> impl FnOnce(&mut Pi) {
     move |pi| {
@@ -218,6 +219,24 @@ impl Pi {
             .find(|entry| entry["message"]["content"][0]["text"] == text);
         entry.unwrap()["id"].as_str().unwrap().to_owned()
     }
+}
+
+#[tokio::test]
+async fn shutdown_saves_the_last_scan_after_a_burst_of_edits() {
+    let mut pi = Pi::new().await;
+    pi.write("a", "zero");
+    pi.start("startup").await;
+    for content in ["one", "two", "three"] {
+        pi.turn(content, |pi| pi.write("a", content)).await;
+    }
+    assert_eq!(pi.turns().len(), 3);
+    pi.event("session_shutdown", json!({ "reason": "quit" }))
+        .await;
+    let work = pi.path("").canonicalize().unwrap();
+    let cache = fs::read(scans_dir(&pi.store()).join(workspace::key(&work))).unwrap();
+    let latest = ObjectId::of(b"three");
+    assert!(cache.windows(32).any(|id| id == latest.as_bytes()));
+    pi.finish().await;
 }
 
 /// A run that ends with an abort sends `agent_end` like any other. A run that pi cuts off at

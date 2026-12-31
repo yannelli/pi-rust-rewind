@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use pi_ext_sdk::{Host, Result, Snapshot, paths};
 use tokio::sync::oneshot;
@@ -21,6 +22,8 @@ use crate::history::Source;
 use crate::legacy::{self, OldRepositories, Unavailable};
 use crate::turns::Turns;
 
+const SCAN_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
 pub struct Session {
     pub host: Host,
     pub config: Config,
@@ -33,6 +36,7 @@ pub struct Session {
     pub navigation: Mutex<Navigation>,
     /// Stops a cleanup when a snapshot needs the store.
     pub stop_cleanup: Arc<AtomicBool>,
+    last_scan_save: Arc<Mutex<Option<Instant>>>,
     told: Mutex<HashSet<Notice>>,
 }
 
@@ -72,6 +76,7 @@ impl Session {
             turns: Turns::default(),
             navigation: Mutex::default(),
             stop_cleanup: Arc::default(),
+            last_scan_save: Arc::default(),
             told: Mutex::default(),
             host: host.clone(),
             config,
@@ -125,10 +130,15 @@ impl Session {
     pub fn start_snapshot(&self, engine: Arc<Engine>) -> oneshot::Receiver<io::Result<ObjectId>> {
         let (done, snapshot) = oneshot::channel();
         let (key, stop_cleanup) = (self.key.clone(), self.stop_cleanup.clone());
+        let last_save = self.last_scan_save.clone();
         tokio::task::spawn_blocking(move || {
             stop_cleanup.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = done.send(engine.snapshot(&key));
-            save_scan(&engine);
+            let result = engine.snapshot(&key);
+            let scanned = result.is_ok();
+            let _ = done.send(result);
+            if scanned {
+                save_snapshot_scan(&engine, &last_save, Instant::now());
+            }
         });
         snapshot
     }
@@ -184,10 +194,20 @@ impl Session {
     }
 }
 
-pub fn save_scan(engine: &Engine) {
+// Warm-up can yield to a waiting snapshot without scanning. It must not delay the first save.
+fn save_snapshot_scan(engine: &Engine, last_save: &Mutex<Option<Instant>>, now: Instant) {
+    let mut last = last_save.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_none_or(|at| now.duration_since(at) >= SCAN_SAVE_INTERVAL) && save_scan(engine) {
+        *last = Some(now);
+    }
+}
+
+pub fn save_scan(engine: &Engine) -> bool {
     if let Err(err) = engine.save_scan() {
         pi_ext_sdk::info!("cannot save the scan: {err}");
+        return false;
     }
+    true
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -236,4 +256,45 @@ pub fn fork_file(agent_dir: &Path, session_file: &str) -> PathBuf {
     let key = SessionKey::new(Some(session_file), "");
     let forks = store_dir(agent_dir).join("forks");
     forks.join(format!("{}.json", key.name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::scans_dir;
+    use pi_ext_e2e::TempDir;
+    use std::fs;
+
+    #[test]
+    fn snapshots_outlast_a_stale_scan_cache() {
+        let temp = TempDir::new().unwrap();
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        let store = temp.path().join("store");
+        let cache = scans_dir(&store).join(workspace::key(&work));
+        let coverage = Coverage {
+            max_file_bytes: 1024,
+            ..Coverage::default()
+        };
+        let open = || Engine::open(&store, &work, &coverage).unwrap();
+        let engine = open();
+        let key = SessionKey::new(None, "test");
+        let last = Mutex::default();
+        let now = Instant::now();
+
+        fs::write(work.join("a"), "one").unwrap();
+        let first = engine.snapshot(&key).unwrap();
+        save_snapshot_scan(&engine, &last, now);
+        let saved = fs::read(&cache).unwrap();
+        fs::write(work.join("a"), "two").unwrap();
+        let next = engine.snapshot(&key).unwrap();
+        save_snapshot_scan(&engine, &last, now + Duration::from_secs(1));
+        assert_ne!(first, next);
+        assert_eq!(fs::read(&cache).unwrap(), saved);
+        assert_eq!(open().snapshot(&key).unwrap(), next);
+
+        save_snapshot_scan(&engine, &last, now + SCAN_SAVE_INTERVAL);
+        assert_ne!(fs::read(&cache).unwrap(), saved);
+    }
 }
