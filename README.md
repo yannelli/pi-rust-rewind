@@ -19,7 +19,7 @@
 
 pi-rust-rewind is an extension for [pi-rust](https://github.com/yannelli/pi-rust), a terminal coding agent. `/rewind` takes the files, the chat, or both back to an earlier message. Your own Git history, branches, and staged changes stay as they are.
 
-Before the first tool of a turn that can change files, the extension takes a snapshot of the working directory. When the run ends, it takes a second one. A turn that changes files gets an entry in the session. A turn that changes nothing costs nothing.
+Before the first tool of a turn that can change files, the extension takes a snapshot of the working directory. When the run ends, it takes a second one. A turn that changes files gets an entry in the session. A turn that changes nothing adds no checkpoint.
 
 ## Install
 
@@ -152,8 +152,13 @@ cargo test
 PI_BIN=/path/to/pi PI_REQUIRE_E2E=1 cargo test --test e2e   # in the real pi
 cargo test --lib --features portable-dir                    # the Windows file access
 PI_REWIND_TEST_SEEDS=500 cargo test --release random        # more random restores
-python3 scripts/bench.py target/release/pi-rust-rewind      # needs a release build
+cargo build --release --locked
+python3 scripts/bench.py target/release/pi-rust-rewind --rewind
 ```
+
+The benchmark uses a temporary Git project with 20,000 files. `--rewind` also checks restore and undo, opens a second project in the same store, lists 1,000 repeated prompts and rescans a recent 16 MiB file. On Windows use `python` and `target/release/pi-rust-rewind.exe`.
+
+To compare two snapshot engine builds on Linux, macOS and Windows, run the CI workflow on the branch to measure. Enter the earlier commit in `baseline`. Each runner measures both builds with 4,000 files for three rounds.
 
 [DESIGN.md](DESIGN.md) describes the snapshots, the store, and the rules for restores.
 
