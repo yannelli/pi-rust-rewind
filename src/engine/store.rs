@@ -1,7 +1,11 @@
 //! The object store: immutable files named by the SHA-256 of their content, shared by all
 //! sessions, workspaces, and pi processes of one agent directory.
 
-use std::collections::HashSet;
+mod check;
+mod scanned;
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher as _};
@@ -11,6 +15,7 @@ use std::path::{Path, PathBuf};
 use super::files::{self, Durability};
 use super::id::{Hasher, ObjectId};
 use super::node::Node;
+pub use check::object_id;
 
 /// Files up to this size are read as a whole, so an object that exists costs no write.
 const SMALL: u64 = 1024 * 1024;
@@ -71,8 +76,12 @@ impl Store {
     }
 
     fn path(&self, id: &ObjectId) -> PathBuf {
-        let hex = id.to_string();
-        let mut path = self.objects_dir();
+        let hex = id.hex();
+        let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
+        let capacity = self.root.as_os_str().len() + "/objects//".len() + hex.len();
+        let mut path = PathBuf::with_capacity(capacity);
+        path.push(&self.root);
+        path.push("objects");
         path.push(&hex[..2]);
         path.push(&hex[2..]);
         path
@@ -109,20 +118,10 @@ impl Store {
         Some(StoreLock(Some(file)))
     }
 
-    /// Whether the object exists with this size. A file that a power failure cut short does not
-    /// count, so it is written again.
-    fn has(&self, path: &Path, len: u64) -> io::Result<bool> {
-        match fs::metadata(path) {
-            Ok(meta) => Ok(meta.len() == len),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-
     pub fn put(&self, content: &[u8]) -> io::Result<ObjectId> {
         let id = ObjectId::of(content);
         let path = self.path(&id);
-        if self.has(&path, content.len() as u64)? {
+        if self.has(&path, Some(content.len() as u64))? {
             return Ok(id);
         }
         let shard = path.parent().unwrap_or(&self.root);
@@ -135,7 +134,7 @@ impl Store {
         };
         let written = file.write_all(content);
         drop(file);
-        self.finish(&temp, written, &path, content.len() as u64)?;
+        self.finish(&temp, written, &path, &id, content.len() as u64)?;
         Ok(id)
     }
 
@@ -145,12 +144,13 @@ impl Store {
         temp: &Path,
         written: io::Result<()>,
         path: &Path,
+        id: &ObjectId,
         len: u64,
     ) -> io::Result<()> {
         let result = written.and_then(|()| fs::rename(temp, path));
         if result.is_err() {
             let _ = fs::remove_file(temp);
-            if self.has(path, len).unwrap_or(false) {
+            if self.has(path, Some(len)).unwrap_or(false) && self.verify(id).is_ok() {
                 return Ok(());
             }
         }
@@ -171,12 +171,13 @@ impl Store {
             self.put_large(&mut source, buffer)?
         } else {
             buffer.clear();
+            buffer.reserve(size as usize + 1);
             source.read_to_end(buffer).map_err(CopyError::Source)?;
             self.put(buffer).map_err(CopyError::Store)?
         };
         match source.limit() {
             1 => Ok(id),
-            _ => Err(CopyError::Source(io::Error::other("its size changed"))),
+            _ => Err(CopyError::Source(size_changed())),
         }
     }
 
@@ -187,6 +188,7 @@ impl Store {
     ) -> Result<ObjectId, CopyError> {
         let created = files::create_temp(&self.objects_dir());
         let (temp, mut file) = created.map_err(CopyError::Store)?;
+        buffer.resize(PIECE, 0);
         let copied = copy_and_hash(source, &mut file, buffer);
         drop(file);
         let (id, len) = copied.inspect_err(|_| {
@@ -194,7 +196,7 @@ impl Store {
         })?;
         let path = self.path(&id);
         let shard = files::create_private_dir(path.parent().unwrap_or(&self.root));
-        self.finish(&temp, shard, &path, len)
+        self.finish(&temp, shard, &path, &id, len)
             .map_err(CopyError::Store)?;
         Ok(id)
     }
@@ -202,17 +204,12 @@ impl Store {
     /// Copies an object to `target` and checks its content on the way.
     pub fn copy_to(&self, id: &ObjectId, target: &mut dyn Write) -> Result<(), ObjectError> {
         let mut source = self.open_object(id)?;
-        let mut hasher = Hasher::default();
-        let mut buffer = vec![0; PIECE];
-        loop {
-            let len = read_piece(&mut source, &mut buffer).map_err(ObjectError::Io)?;
-            if len == 0 {
-                break;
-            }
-            hasher.update(&buffer[..len]);
-            target.write_all(&buffer[..len]).map_err(ObjectError::Io)?;
-        }
-        if hasher.finish() == *id {
+        let mut buffer = vec![0; 16 * 1024];
+        let (actual, _) =
+            copy_and_hash(&mut source, target, &mut buffer).map_err(|err| match err {
+                CopyError::Source(err) | CopyError::Store(err) => ObjectError::Io(err),
+            })?;
+        if actual == *id {
             return Ok(());
         }
         Err(ObjectError::Damaged(*id))
@@ -220,7 +217,12 @@ impl Store {
 
     pub fn read(&self, id: &ObjectId) -> Result<Vec<u8>, ObjectError> {
         let mut content = Vec::new();
-        self.copy_to(id, &mut content)?;
+        self.open_object(id)?
+            .read_to_end(&mut content)
+            .map_err(ObjectError::Io)?;
+        if ObjectId::of(&content) != *id {
+            return Err(ObjectError::Damaged(*id));
+        }
         Ok(content)
     }
 
@@ -254,28 +256,10 @@ impl Store {
             let _ = self.renew_generation();
         }
     }
-
-    /// The ids of all objects.
-    pub fn ids(&self) -> io::Result<HashSet<ObjectId>> {
-        let mut ids = HashSet::new();
-        for shard in fs::read_dir(self.objects_dir())? {
-            let shard = shard?;
-            if !shard.file_type()?.is_dir() {
-                continue;
-            }
-            let start = shard.file_name();
-            for object in fs::read_dir(shard.path())? {
-                let name = object?.file_name();
-                ids.extend(object_id(&start, &name));
-            }
-        }
-        Ok(ids)
-    }
 }
 
-/// The id of the object file `name` in the directory `shard`.
-pub fn object_id(shard: &std::ffi::OsStr, name: &std::ffi::OsStr) -> Option<ObjectId> {
-    ObjectId::parse(&format!("{}{}", shard.to_str()?, name.to_str()?))
+fn size_changed() -> io::Error {
+    io::Error::other("its size changed")
 }
 
 fn read_piece(source: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -289,10 +273,9 @@ fn read_piece(source: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
 
 fn copy_and_hash(
     source: &mut dyn Read,
-    target: &mut File,
+    target: &mut dyn Write,
     buffer: &mut Vec<u8>,
 ) -> Result<(ObjectId, u64), CopyError> {
-    buffer.resize(PIECE, 0);
     let (mut hasher, mut total) = (Hasher::default(), 0);
     loop {
         let len = read_piece(source, buffer).map_err(CopyError::Source)?;
@@ -302,5 +285,8 @@ fn copy_and_hash(
         hasher.update(&buffer[..len]);
         target.write_all(&buffer[..len]).map_err(CopyError::Store)?;
         total += len as u64;
+        if len == buffer.len() && len < PIECE {
+            buffer.resize(PIECE, 0);
+        }
     }
 }

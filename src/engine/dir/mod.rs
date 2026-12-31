@@ -44,8 +44,12 @@ pub struct Listing {
 impl Dir {
     /// The directory `path` below this one. A symlink on the way is [`io::ErrorKind::NotADirectory`].
     pub fn open_below(&self, path: &RelPath) -> io::Result<Dir> {
-        let mut dir = self.try_clone()?;
-        for name in path.names() {
+        let mut names = path.names();
+        let Some(first) = names.next() else {
+            return self.try_clone();
+        };
+        let mut dir = self.open_dir(first)?;
+        for name in names {
             dir = dir.open_dir(name)?;
         }
         Ok(dir)

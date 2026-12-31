@@ -25,6 +25,17 @@ impl Chain {
         Chain { rules, above }
     }
 
+    /// A recompiled ignore file, even in an ancestor, invalidates earlier matches.
+    pub fn same_as(&self, other: &Chain) -> bool {
+        std::ptr::eq(self, other)
+            || (Arc::ptr_eq(&self.rules, &other.rules)
+                && match (&self.above, &other.above) {
+                    (Some(a), Some(b)) => a.same_as(b),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
     /// The closest rule that matches decides.
     pub fn excludes(&self, path: &Path, is_dir: bool) -> bool {
         let mut chain = Some(self);

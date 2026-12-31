@@ -4,10 +4,13 @@
 
 mod build;
 mod copy;
+#[cfg(test)]
+mod tests;
 mod walk;
 
+use std::borrow::Cow;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use super::dir::Dir;
 use super::ignore_files::Chain;
@@ -34,21 +37,34 @@ struct Job {
     only_included: bool,
 }
 
-struct Visit {
-    path: RelPath,
-    only_included: bool,
-    result: Result<Vec<Draft>, Reason>,
+struct Visit<'a> {
+    job: Job,
+    result: Result<Entries<'a>, Reason>,
 }
 
-struct Draft {
-    name: Name,
-    state: State,
+struct Entries<'a> {
+    records: Cow<'a, [Record]>,
+    copies: Vec<usize>,
+    children: Vec<(usize, Mode)>,
+    unusable: Vec<Name>,
 }
 
-enum State {
-    Done(Record),
-    Copy,
-    Dir(Mode),
+impl Entries<'_> {
+    /// Directories and uncovered names have no cached stat data.
+    fn set_item(&mut self, at: usize, item: Item) {
+        if self.records[at].item != item {
+            let record = &mut self.records.to_mut()[at];
+            record.item = item;
+            record.stat = Default::default();
+            record.settled = false;
+        }
+    }
+
+    fn set_record(&mut self, at: usize, record: Record) {
+        if self.records[at] != record {
+            self.records.to_mut()[at] = record;
+        }
+    }
 }
 
 impl Scan<'_> {
@@ -58,26 +74,28 @@ impl Scan<'_> {
             rules: self.rules.outer(),
             only_included: false,
         };
-        let visits = pool::walk(first, |job, added| self.visit(job, added));
-        let mut visits = visits.into_iter().collect::<io::Result<Vec<Visit>>>()?;
+        let mut applied = self
+            .rules
+            .applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let visits = pool::walk(first, |job, added| self.visit(job, added, &applied));
+        let mut visits = visits.into_iter().collect::<io::Result<Vec<Visit<'_>>>>()?;
         self.copy_files(&mut visits)?;
-        self.build(visits)
-    }
-}
-
-fn record(name: &[u8], item: Item) -> Record {
-    Record {
-        name: name.to_vec(),
-        item,
-        stat: Default::default(),
-        settled: false,
+        applied.clear();
+        self.build(visits, &mut applied)
     }
 }
 
 /// A path that goes away during the scan is [`Reason::Unreadable`]. Many programs save a file by
 /// replacing it, and a snapshot without the file would let a restore delete it.
-fn uncovered(name: &[u8], reason: Reason) -> State {
-    State::Done(record(name, Item::Uncovered(reason)))
+fn uncovered(name: Name, reason: Reason) -> Record {
+    Record {
+        name,
+        item: Item::Uncovered(reason),
+        stat: Default::default(),
+        settled: false,
+    }
 }
 
 fn store_failed(err: io::Error) -> io::Error {

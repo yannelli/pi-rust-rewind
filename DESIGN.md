@@ -4,7 +4,7 @@
 
 ## Goals
 
-1. A turn that changes no files costs nothing.
+1. A read-only tool does not wait for a snapshot. An unchanged turn adds no checkpoint.
 2. The first snapshot of a workspace is paid once, not once per session.
 3. A restore never loses data: it touches only files it knows, it can be undone, and a crash halfway can be recovered.
 4. Existing users keep their settings, their command, and their old checkpoints.
@@ -23,12 +23,14 @@
 - The permission bits are recorded as a whole on Unix, not only the executable bit: a deleted file with mode 600 must not come back readable for others. The bits of a git tree are only "executable" or not, and Windows has none. Such a mode is equal to every mode with the same executable bit, and a file that replaces another one then keeps the other bits.
 - A node also lists the topmost uncovered paths directly below it, with a reason (excluded, nested repository, too large, unreadable, special file). Restores need them.
 - Names are bytes on Unix. A name that is not UTF-8 survives a round trip, also in the JSON files of the store, which write such bytes as `%XX`. On Windows, a name that is not valid Unicode is uncovered.
-- Scanning stats every covered candidate and hashes only files whose stat data differs from the cache of the last scan of this workspace: size, mtime in nanoseconds, and on Unix also ctime, inode, and mode. A cached entry is not trusted when its mtime or ctime is less than 2 seconds before the scan that recorded it, or after it, because a later write can leave the same stat data.
-- Copying hashes while it writes to a temporary file in the store, then renames it to its id. The scan stats again after the copy. When the file changed meanwhile, it copies it again, at most 3 times, then records it as unreadable. A file whose content has another size than its stat data counts as changed.
+- Scanning stats every covered candidate. Reusing a file without hashing it requires a settled cache record with matching metadata: size, mtime in nanoseconds, and on Unix also ctime, inode, and mode. A cached entry is not trusted when its mtime or ctime is less than 2 seconds before the scan that recorded it, or after it, because a later write can leave the same stat data.
+- A scan sorts each directory once and reuses its records until something changes. A covered file or link can skip another rule match only in the same session, with unchanged metadata, the same inclusion state and the same ignore rules all the way to the root. A scan loaded from disk has no saved rule decisions.
+- Files up to 1 MiB are hashed in memory. Larger files stream to a temporary file in the store as they are hashed. If the metadata matches but is too recent to trust, the scan can instead hash the file while comparing it byte for byte with its stored copy. A mismatch starts a fresh copy from the beginning. The scan stats again after the copy. When the file changed meanwhile, it copies it again, at most 3 times, then records it as unreadable. A file whose content has another size than its stat data counts as changed.
 - A path that goes away between the listing and the stat is recorded as unreadable, and a directory whose stat data changes during its listing is listed again. A snapshot that misses a file for this reason would let a restore delete it.
 - Scanning and hashing use up to 8 threads. No subprocess runs for a scan.
 - Objects are written once and never changed. Two pi processes may write the same object at the same time. An object with a wrong size, which a power failure can leave, is written again.
-- The scan cache is one file per workspace in `store/scans/`, with a checksum. `store/id` changes whenever objects are removed. When it differs from the one in the cache, and once at the start of each session, the scan checks which objects exist and copies the missing ones again.
+- The scan cache is one file per workspace in `store/scans/`, with a checksum. The warm-up and first successful snapshot save it if it changed. Later snapshots refresh it at most once a minute. Shutdown uses the time left in the checkpoint budget for a final save. Only this cache can lag behind. A crash can mean more work on the next scan, not a lost checkpoint.
+- `store/id` changes when objects are removed. At the start of a session and on a change of this id, the scan checks the objects named in this workspace's cache. Unix checks those paths directly. Windows reads at most eight directory entries per requested object in each shard before checking the remaining paths directly. A missing or truncated file object forces another copy. The old record stays until the scan can tell whether the file itself was deleted.
 
 ### What is covered
 
@@ -97,7 +99,7 @@ How the other restores fit:
 ## `/rewind`
 
 1. List the user messages of the current branch, newest first: the first line of the message shortened to fit, how long ago it was, and what its turn changed, for example `3 files: src/a.rs, src/b.rs, …`. Add an entry to undo the last restore when there is one, and one for the newest files when they are out of its reach.
-2. After a choice, compare the workspace with the target and offer what applies, with the effect in the text, for example `Files and chat (2 changed, 1 deleted)`, `Files only (…)`, `Chat only`. When the files already match, or are not available, offer only the chat and say why. An undo and the newest files ask with the same counts, because the files can have changed since the restore.
+2. Resolve the files for the selected message only. Compare the workspace with the target and offer what applies, with the effect in the text, for example `Files and chat (2 changed, 1 deleted)`, `Files only (…)`, `Chat only`. When the files already match, or are not available, offer only the chat and say why. An undo and the newest files ask with the same counts, because the files can have changed since the restore.
 3. Restore the files first, then the chat with `ctx.navigateTree(userEntryId, { summarize: false })` through `pi.call`, and put the message text back in the editor.
 4. A restore carries out only the plan that the user saw. When the files changed while the dialog was open, it refuses.
 5. When the file restore fails, say what happened and change nothing else. The chat goes back only when the user confirms it.

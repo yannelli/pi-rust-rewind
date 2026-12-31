@@ -13,10 +13,10 @@ fn threads() -> usize {
 
 /// Runs `work` on every item and returns the results in the order of the items.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = threads().min(items.len());
-    if threads <= 1 {
+    if items.len() <= 1 {
         return items.iter().map(work).collect();
     }
+    let threads = threads().min(items.len());
     let next = AtomicUsize::new(0);
     let run = || {
         let mut results = Vec::new();

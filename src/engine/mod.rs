@@ -188,15 +188,18 @@ impl Engine {
             .as_ref()
             .is_some_and(|(_, known)| *known == generation);
         let mut tree = match loaded {
-            Some((tree, _)) => tree,
-            None => Tree::clone(&last.tree),
+            Some((tree, _)) => Arc::new(tree),
+            None => last.tree.clone(),
         };
         // Once per session also without a cleanup, so a store that lost files heals itself.
         if !tree.dirs.is_empty() {
-            let ids = self.store.ids()?;
-            tree.retain_objects(|id| ids.contains(id));
+            let missing = self.store.missing(tree.objects())?;
+            if !missing.is_empty() {
+                Arc::make_mut(&mut tree).forget_missing(&missing);
+                last.is_saved = false;
+            }
         }
-        last.tree = Arc::new(tree);
+        last.tree = tree;
         last.generation = generation;
         Ok(())
     }

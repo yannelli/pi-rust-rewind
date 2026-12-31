@@ -1,7 +1,7 @@
 //! The result of a scan in memory: what the workspace has now, with the stat data to notice
 //! changes. The next scan uses it as its cache, also in a later session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub struct Record {
     pub settled: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirRecord {
     /// The id of the node with these entries.
     pub node: ObjectId,
@@ -58,7 +58,9 @@ impl Tree {
     /// Writes the tree for the next session. `generation` tells it whether objects were removed
     /// since. The checksum matters: a damaged file could name a wrong object for a file.
     pub fn save(&self, path: &Path, workspace: &Path, generation: &str) -> io::Result<()> {
-        let mut out = Writer::default();
+        let mut out = Writer(MAGIC.to_vec());
+        out.raw(&[0; 32]);
+        let body = out.0.len();
         out.bytes(workspace.as_os_str().as_encoded_bytes());
         out.bytes(generation.as_bytes());
         for (path, dir) in &self.dirs {
@@ -69,10 +71,9 @@ impl Tree {
                 .iter()
                 .for_each(|record| record.encode(&mut out));
         }
-        let mut content = MAGIC.to_vec();
-        content.extend_from_slice(ObjectId::of(&out.0).as_bytes());
-        content.append(&mut out.0);
-        files::write_atomic(path, &content, Durability::Cached)
+        let checksum = ObjectId::of(&out.0[body..]);
+        out.0[MAGIC.len()..body].copy_from_slice(checksum.as_bytes());
+        files::write_atomic(path, &out.0, Durability::Cached)
     }
 
     /// The saved tree and its generation; `None` when there is none for this workspace.
@@ -108,17 +109,29 @@ impl Tree {
         self.dirs.len() == other.dirs.len() && self.dirs.iter().all(is_known)
     }
 
-    /// Forgets the records whose objects do not exist, so the next scan copies them again.
-    pub fn retain_objects(&mut self, exists: impl Fn(&ObjectId) -> bool) {
-        let is_known = |item: &Item| item.id().is_none_or(|id| exists(&id));
-        self.dirs.retain(|_, dir| exists(&dir.node));
+    /// Cached objects and their sizes when known. A link's stat size need not be its target length.
+    pub fn objects(&self) -> impl Iterator<Item = (ObjectId, Option<u64>)> {
+        self.dirs.values().flat_map(|dir| {
+            let contents = dir.records.iter().filter_map(|record| {
+                let size = matches!(record.item, Item::File { .. }).then_some(record.stat.size);
+                Some((record.item.id()?, size))
+            });
+            std::iter::once((dir.node, None)).chain(contents)
+        })
+    }
+
+    pub fn forget_missing(&mut self, missing: &HashSet<ObjectId>) {
+        self.dirs.retain(|_, dir| !missing.contains(&dir.node));
         for dir in self.dirs.values_mut() {
-            if !dir.records.iter().all(|record| is_known(&record.item)) {
-                let records = dir.records.iter().filter(|record| is_known(&record.item));
-                *dir = Arc::new(DirRecord {
-                    node: dir.node,
-                    records: records.cloned().collect(),
-                });
+            // Removing the record would let a scan reuse the old node if the file went away too.
+            let needs_copy =
+                |r: &Record| r.settled && r.item.id().is_some_and(|id| missing.contains(&id));
+            if dir.records.iter().any(needs_copy) {
+                for record in &mut Arc::make_mut(dir).records {
+                    if needs_copy(record) {
+                        record.settled = false;
+                    }
+                }
             }
         }
     }
@@ -230,12 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn records_without_their_object_are_forgotten() {
+    fn records_without_their_object_need_a_new_copy() {
         let mut tree = sample();
         let dir = RelPath::parse(b"d/e").unwrap();
-        tree.retain_objects(|id| *id == ObjectId::of(b"node"));
-        assert_eq!(tree.dirs[&dir].records.len(), 1);
-        tree.retain_objects(|_| false);
+        tree.forget_missing(&HashSet::from([ObjectId::of(b"x")]));
+        assert!(!tree.dirs[&dir].records[0].settled);
+        assert!(tree.dirs[&dir].records[1].settled);
+        tree.forget_missing(&HashSet::from([ObjectId::of(b"node")]));
         assert!(tree.dirs.is_empty());
     }
 }

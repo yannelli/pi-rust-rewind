@@ -96,12 +96,17 @@ impl RelPath {
 
     /// The parent directory and the last name; the root has none.
     pub fn split(&self) -> Option<(RelPath, &[u8])> {
+        let (parent, name) = self.split_bytes()?;
+        Some((RelPath(parent.to_vec()), name))
+    }
+
+    pub(super) fn split_bytes(&self) -> Option<(&[u8], &[u8])> {
         if self.is_root() {
             return None;
         }
         match self.0.iter().rposition(|byte| *byte == b'/') {
-            Some(at) => Some((RelPath(self.0[..at].to_vec()), &self.0[at + 1..])),
-            None => Some((RelPath::default(), &self.0)),
+            Some(at) => Some((&self.0[..at], &self.0[at + 1..])),
+            None => Some((&[], &self.0)),
         }
     }
 

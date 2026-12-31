@@ -1,81 +1,112 @@
 //! The last step of a scan: writes the directory nodes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use super::{Scan, State, Visit, record, store_failed};
+use super::{Entries, Job, Scan, Visit, store_failed, uncovered};
 use crate::engine::node::{self, Item, Reason};
 use crate::engine::path::RelPath;
 use crate::engine::pool;
+use crate::engine::rules::Applied;
 use crate::engine::tree::{DirRecord, Record, Tree};
-
-/// A directory that is done, or why it has no node.
-type Built = Result<Arc<DirRecord>, Reason>;
 
 impl Scan<'_> {
     /// Writes the nodes, the deepest directories first.
-    pub(super) fn build(&self, visits: Vec<Visit>) -> io::Result<Tree> {
-        let mut levels: Vec<Vec<Visit>> = Vec::new();
+    pub(super) fn build(
+        &self,
+        visits: Vec<Visit<'_>>,
+        applied: &mut HashMap<RelPath, Applied>,
+    ) -> io::Result<Tree> {
+        let mut tree = Tree {
+            dirs: HashMap::with_capacity(visits.len()),
+        };
+        let mut uncovered = HashMap::new();
+        let mut levels: Vec<Vec<Visit<'_>>> = Vec::new();
         for visit in visits {
-            let depth = visit.path.depth();
+            let depth = visit.job.path.depth();
             levels.resize_with(levels.len().max(depth + 1), Vec::new);
             levels[depth].push(visit);
         }
-        let mut built = HashMap::new();
         while let Some(level) = levels.pop() {
-            let dirs = pool::map(&level, |visit| self.build_dir(visit, &built));
-            for (visit, dir) in level.into_iter().zip(dirs) {
-                built.insert(visit.path, dir?);
-            }
-        }
-        let dirs = built
-            .into_iter()
-            .filter_map(|(path, dir)| Some((path, dir.ok()?)));
-        Ok(Tree {
-            dirs: dirs.collect(),
-        })
-    }
-
-    fn build_dir(&self, visit: &Visit, below: &HashMap<RelPath, Built>) -> io::Result<Built> {
-        let drafts = match &visit.result {
-            Ok(drafts) => drafts,
-            Err(reason) => return Ok(Err(*reason)),
-        };
-        let mut records = Vec::with_capacity(drafts.len());
-        for draft in drafts {
-            match &draft.state {
-                State::Done(record) => records.push(record.clone()),
-                State::Copy => {}
-                State::Dir(mode) => {
-                    let item = match below.get(&visit.path.join(&draft.name)) {
-                        Some(Ok(dir)) => Item::Dir {
-                            id: dir.node,
-                            mode: *mode,
-                        },
-                        Some(Err(reason)) => Item::Uncovered(*reason),
-                        None => Item::Uncovered(Reason::Unreadable),
-                    };
-                    records.push(record(&draft.name, item));
+            let mut changed = Vec::new();
+            for Visit { job, result } in level {
+                match result.and_then(|entries| entries.resolve(&job, &tree, &uncovered)) {
+                    Err(reason) => {
+                        uncovered.insert(job.path, reason);
+                    }
+                    Ok(Cow::Borrowed(_)) => {
+                        let dir = self.known.dirs[&job.path].clone();
+                        job.finish(dir, &mut tree, applied);
+                    }
+                    Ok(Cow::Owned(records)) => changed.push((job, records)),
                 }
             }
+            let nodes = pool::map(&changed, |(_, records)| {
+                let entries = records.iter().map(|record| (&record.name[..], record.item));
+                self.store.put(&node::encode(entries)).map_err(store_failed)
+            });
+            for ((job, records), node) in changed.into_iter().zip(nodes) {
+                let dir = Arc::new(DirRecord {
+                    node: node?,
+                    records,
+                });
+                job.finish(dir, &mut tree, applied);
+            }
         }
-        let is_covered = |record: &Record| !matches!(record.item, Item::Uncovered(_));
-        if visit.only_included && !records.iter().any(is_covered) {
-            return Ok(Err(Reason::Excluded));
+        Ok(tree)
+    }
+}
+
+impl Job {
+    fn finish(self, dir: Arc<DirRecord>, tree: &mut Tree, applied: &mut HashMap<RelPath, Applied>) {
+        applied.insert(
+            self.path.clone(),
+            Applied {
+                chain: self.rules,
+                only_included: self.only_included,
+                dir: Arc::downgrade(&dir),
+            },
+        );
+        tree.dirs.insert(self.path, dir);
+    }
+}
+
+impl<'a> Entries<'a> {
+    fn resolve(
+        mut self,
+        job: &Job,
+        tree: &Tree,
+        uncovered_dirs: &HashMap<RelPath, Reason>,
+    ) -> Result<Cow<'a, [Record]>, Reason> {
+        for (at, mode) in std::mem::take(&mut self.children) {
+            let child = job.path.join(&self.records[at].name);
+            let item = match tree.dirs.get(&child) {
+                Some(dir) => Item::Dir { id: dir.node, mode },
+                None => Item::Uncovered(*uncovered_dirs.get(&child).unwrap_or(&Reason::Unreadable)),
+            };
+            self.set_item(at, item);
         }
-        records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        records.dedup_by(|a, b| a.name == b.name);
-        if let Some(known) = self.known.dirs.get(&visit.path)
-            && known.records == records
+        if job.only_included
+            && self
+                .records
+                .iter()
+                .all(|r| matches!(r.item, Item::Uncovered(_)))
         {
-            return Ok(Ok(known.clone()));
+            return Err(Reason::Excluded);
         }
-        let entries = records.iter().map(|record| (&record.name[..], record.item));
-        let node = self
-            .store
-            .put(&node::encode(entries))
-            .map_err(store_failed)?;
-        Ok(Ok(Arc::new(DirRecord { node, records })))
+        // Lossy Windows names can collide with each other or a valid name.
+        if !self.unusable.is_empty() {
+            let records = self.records.to_mut();
+            records.extend(
+                self.unusable
+                    .into_iter()
+                    .map(|name| uncovered(name, Reason::Unreadable)),
+            );
+            records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            records.dedup_by(|a, b| a.name == b.name);
+        }
+        Ok(self.records)
     }
 }

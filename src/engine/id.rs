@@ -21,6 +21,15 @@ impl ObjectId {
         &self.0
     }
 
+    pub(super) fn hex(&self) -> [u8; 64] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0; 64];
+        for (byte, pair) in self.0.iter().zip(hex.as_chunks_mut::<2>().0) {
+            *pair = [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]];
+        }
+        hex
+    }
+
     /// 64 lowercase hex digits, as [`fmt::Display`] writes them.
     pub fn parse(hex: &str) -> Option<ObjectId> {
         let digits = hex.as_bytes();
@@ -45,7 +54,7 @@ fn digit(byte: u8) -> Option<u8> {
 
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        f.write_str(std::str::from_utf8(&self.hex()).expect("hex is ASCII"))
     }
 }
 

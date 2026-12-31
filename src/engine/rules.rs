@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ignore::Match;
 use ignore::gitignore::Gitignore;
@@ -13,6 +13,7 @@ use super::dir::Dir;
 use super::ignore_files::{Chain, IGNORE_FILES, compile, outer_rules, read_rules};
 use super::path::{Name, RelPath, is_dot_git};
 use super::stat::{Stat, Time};
+use super::tree::DirRecord;
 
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
@@ -51,6 +52,23 @@ pub struct Rules {
     session_dir: Option<RelPath>,
     pub max_file_bytes: u64,
     compiled: Mutex<HashMap<RelPath, Compiled>>,
+    pub(super) applied: Mutex<HashMap<RelPath, Applied>>,
+}
+
+/// Proof that this process checked the covered entries against these rules. A tree from a
+/// previous session may have been scanned with different settings or different outer rules.
+pub(super) struct Applied {
+    pub chain: Arc<Chain>,
+    pub only_included: bool,
+    pub dir: Weak<DirRecord>,
+}
+
+impl Applied {
+    pub fn matches(&self, dir: &Arc<DirRecord>, chain: &Chain, only_included: bool) -> bool {
+        self.dir.as_ptr() == Arc::as_ptr(dir)
+            && self.only_included == only_included
+            && self.chain.same_as(chain)
+    }
 }
 
 struct Compiled {
@@ -80,6 +98,7 @@ impl Rules {
             }),
             max_file_bytes: coverage.max_file_bytes,
             compiled: Mutex::default(),
+            applied: Mutex::default(),
         }
     }
 
@@ -99,6 +118,11 @@ impl Rules {
         if self.is_never_covered(path) {
             return Verdict::Excluded;
         }
+        #[cfg(unix)]
+        let absolute = self
+            .workspace
+            .join(super::path::name_to_os(path.as_bytes()));
+        #[cfg(not(unix))]
         let absolute = self.workspace.join(path.to_os());
         if !self.include.is_empty()
             && self
@@ -122,13 +146,14 @@ impl Rules {
     }
 
     fn is_never_covered(&self, path: &RelPath) -> bool {
-        let Some((parent, name)) = path.split() else {
+        let Some((parent, name)) = path.split_bytes() else {
             return false;
         };
         is_dot_git(name)
             || name.starts_with(TEMP_PREFIX)
             || self.never.contains(path)
-            || (name.ends_with(b".jsonl") && self.session_dir.as_ref() == Some(&parent))
+            || (name.ends_with(b".jsonl")
+                && self.session_dir.as_ref().map(RelPath::as_bytes) == Some(parent))
     }
 
     fn leads_to_included(&self, path: &RelPath) -> bool {
