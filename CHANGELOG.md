@@ -4,8 +4,8 @@
 
 A new engine for checkpoints and restores.
 
-- A new session no longer copies the whole project first. With 20,000 files, the first tool waits about 50 ms instead of 2.4 s.
-- A turn that changes no files costs nothing and has no checkpoint.
+- A new session reuses the project's snapshots. In a [20,000-file Linux benchmark](DESIGN.md#cost), the first tool in a later session waited 21 ms instead of 2.4 s.
+- Read-only tools do not wait for a snapshot. An unchanged turn adds no checkpoint.
 - `/rewind` shows how many files change before you choose, and it can undo the last file restore.
 - After several restores, `/rewind` still offers the newest files, with the edits you made yourself.
 - A restore that fails puts the files back. After a crash, `/rewind` offers to finish or undo it.

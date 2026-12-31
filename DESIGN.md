@@ -213,16 +213,32 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 
 ## Cost
 
-Measured with `scripts/bench.py` on Linux (aarch64, 16 cores in use by other work), release build, 20,000 files and 106 MB in a git repository, medians of 5 rounds (old release: 3 rounds).
+These are median waits in milliseconds on Linux ARM64 (16 cores, ext4). The benchmark creates a temporary Git project with 20,000 files occupying 105.7 MiB. It drives the extension over RPC without a model. Restore and undo include the preview, with immediate answers to dialogs. The benchmark checks the resulting bytes.
 
-| Case | Old release | Target | Now |
-| --- | --- | --- | --- |
-| Tool wait, first session ever | 2,345 ms | under 600 ms | 130 ms |
-| The same after 1.5 s of background scan | 2,324 ms | near 0 | 40 ms |
-| Tool wait, first turn of a later session | 2,352 ms | under 60 ms | 34 ms |
-| Tool wait, later turns | 70 ms | under 40 ms | 10 ms |
-| End of a turn with changes | 91 ms | under 40 ms | 15 ms |
-| Turn without a tool that can change files | 134 ms | 0 ms | 0.2 ms |
-| Store after two sessions | 165 MB | under 115 MB | 112 MB |
+| Case | v0.6.0 | Earlier engine (`8624d23`) | Optimized (`2d604ee`) |
+| --- | ---: | ---: | ---: |
+| First tool, empty store | 2,426 | 116.8 | 110.5 |
+| First tool after 1.5 s of background scanning | 2,384 | 36.2 | 35.2 |
+| First tool in a later session | 2,365 | 32.7 | 21.0 |
+| Tool on a later turn | 76.9 | 9.3 | 3.1 |
+| End of a turn with changes | 101.5 | 14.3 | 10.0 |
+| End of an unchanged turn | 76.1 | 6.4 | 3.0 |
+| Read-only turn | 151.7 | 0.14 | 0.13 |
+| Restore the last edit | — | 44.4 | 33.5 |
+| Undo the restore | — | 46.3 | 38.1 |
+| Reopen a one-file project sharing the store | — | 19.3 | 6.6 |
+| List 1,000 repeated prompts | — | 326.1 | 7.7 |
+| Tool with a recent 16 MiB file | — | 29.0 | 11.6 |
 
-After the background scan, the wait is that of a later turn plus the files that changed less than 2 seconds before that scan. In the benchmark that is a part of all files, because it creates them just before.
+Run `cargo build --release --locked` at each revision. Use the same [benchmark](scripts/bench.py) with each executable. The two engine builds ran six rounds each, alternating which ran first. The published version ran three rounds without the extra cases.
+
+```sh
+python3 scripts/bench.py /path/to/engine --baseline /path/to/earlier --rewind --files 20000 --rounds 6
+python3 scripts/bench.py /path/to/v0.6.0 --files 20000 --rounds 3 -- rewind
+```
+
+The first scan still has to read every covered file. After the background scan, files created within the two-second timestamp window still need a full hash. The first two rows vary with disk load and file age.
+
+The store after two sessions occupied 161.4 MiB on v0.6.0 and 109.3 MiB on both engine builds. The optimized Linux ARM64 binary grew by 64 KiB.
+
+For a separate write test, start a new session after importing the project, append one line to each of 25 different files in separate turns, then shut down normally. GNU `time` measured the extension process including shutdown, not workspace creation. Over four alternating rounds, median peak RSS fell from 45.5 to 17.1 MiB and filesystem output from 46.0 to 2.6 MiB (512-byte blocks). These are writes charged to the process, not physical disk traffic.
