@@ -224,3 +224,29 @@ fn what_is_missing_has_a_reason() {
     let error = late.read(&old.engine, unknown).map(|t| t.snapshot);
     assert_eq!(error, Err(Unavailable::TimedOut));
 }
+
+/// git writes more than a pipe holds, and the reader would take more than a minute.
+#[test]
+fn git_ends_at_its_time_limit() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let old = Old::new();
+    old.write("large", &"x".repeat(SIZE));
+    old.commit("one", "");
+    let git = git::Git {
+        repository: repositories_dir(&old.agent()).join("one/.git"),
+        deadline: Instant::now() + Duration::from_secs(1),
+    };
+    let mut total = 0;
+    let result = git.run(&["cat-file", "blob", "HEAD:large"], &[], |output| {
+        let mut piece = [0; 1024];
+        loop {
+            match output.read(&mut piece)? {
+                0 => return Ok(()),
+                len => total += len,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(result.map(drop), Err(Unavailable::TimedOut));
+    assert!(total < SIZE, "git went on after its time limit");
+}

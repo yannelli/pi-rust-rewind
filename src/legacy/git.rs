@@ -57,6 +57,9 @@ impl Git {
         input: &[u8],
         read: impl FnOnce(&mut ChildStdout) -> io::Result<T>,
     ) -> Result<(ExitStatus, T), Unavailable> {
+        if Instant::now() >= self.deadline {
+            return Err(Unavailable::TimedOut);
+        }
         let mut command = self.command();
         let command = command.args(args);
         let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
