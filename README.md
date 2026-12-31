@@ -1,6 +1,23 @@
-# pi-rust-rewind
+<p align="center">
+  <img src="brand/cover.jpg" width="100%" alt="pi-rust-rewind: a cream chevron plate pulled left out of a stack of rust-colored plates, beside yannelli/pi-rust-rewind.">
+</p>
 
-`/rewind` for [pi-rust](https://github.com/yannelli/pi-rust). It takes the files, the chat, or both back to an earlier message.
+<h1 align="center">pi-rust-rewind: checkpoints for your coding agent</h1>
+
+<p align="center">
+  <b>Undo your coding agent's changes.</b> Go back to any earlier turn and restore the files, the conversation, or both.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#use">Use</a> ·
+  <a href="#what-it-covers">What it covers</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="LICENSE">GPL-3.0-or-later</a>
+</p>
+
+pi-rust-rewind is an extension for [pi-rust](https://github.com/yannelli/pi-rust), a terminal coding agent. `/rewind` takes the files, the chat, or both back to an earlier message. Your own Git history, branches, and staged changes stay as they are.
 
 Before the first tool of a turn that can change files, the extension takes a snapshot of the working directory. When the run ends, it takes a second one. A turn that changes files gets an entry in the session. A turn that changes nothing costs nothing.
 
@@ -93,6 +110,40 @@ Once a day, a cleanup removes what no session uses. The checkpoints of a session
 Releases before 0.7.0 kept checkpoints in git repositories in `<agentDir>/ext/rewind/sessions`. They appear in `/rewind` like new ones as long as git is installed and the repository exists. The extension reads these repositories and does not write to them. The cleanup removes a repository when it found no session for it for 90 days and nothing in it was modified for 90 days. When it cannot read a place where sessions can be, it removes none and the 90 days start again.
 
 An old checkpoint does not say which files it left out. A restore keeps the files that the ignore rules of that time or of today exclude, and deletes other new files. The option shows how many.
+
+## FAQ
+
+### How do I undo changes that my coding agent made?
+
+Run `/rewind` in pi-rust, choose the message, and choose **Files only**. The files go back to how they were before the agent worked on that message. Changes from later turns, and edits you made yourself since then, go back too.
+
+### Can I undo a restore?
+
+Yes. Run `/rewind` again and choose **Undo the last file restore**. After several restores, **The newest files** brings back the files from before the first one.
+
+### Can I edit an earlier prompt and keep my current code?
+
+Yes. Run `/rewind`, choose the message, and choose **Chat only**. The files stay as they are, and the text of the message returns to the editor.
+
+### Does /rewind change my Git history or staged changes?
+
+No. The extension does not write to the project's `.git`, so commits, branches, and the index stay the same.
+
+### Does my project have to be a Git repository?
+
+No. The project can be any directory except your home directory and the directories above it, and git does not have to be installed. Only checkpoints of releases before 0.7.0 need git.
+
+### Which files does a checkpoint skip?
+
+Ignored files, dependencies and caches such as `node_modules`, Git repositories inside the project, and files above 256 MB. A restore leaves them unchanged. [What it covers](#what-it-covers) has the full list, and the [settings](#settings) change it.
+
+### Where are the checkpoints?
+
+On your computer, in `~/.pi/agent/ext/rewind`. Nothing is uploaded.
+
+### Does it work with the original pi?
+
+No. This extension is for pi-rust. For pi, use [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind).
 
 ## Development
 
