@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! rewind under the pi binary logs a warning only when a checkpoint really fails.
 
-use pi_ext_e2e::{Output, Run, Turn, Value, cargo_bin, json, pi_bin_or_skip};
+use pi_ext_e2e::{Output, Run, Turn, Value, json, pi_bin_or_skip};
 
 const FAKE_GIT: [(&str, &str); 4] = [
     ("work/.git/HEAD", "ref: refs/heads/main\n"),
@@ -13,9 +15,7 @@ const FAKE_GIT: [(&str, &str); 4] = [
 ];
 
 fn rewind() -> Run {
-    Run::new(cargo_bin("pi-rust-ext", "pi-rust-ext"))
-        .args(["rewind"])
-        .env("PI_EXT_LOG", "info")
+    Run::new(env!("CARGO_BIN_EXE_pi-rust-rewind")).env("PI_EXT_LOG", "info")
 }
 
 fn run(run: Run, turns: Vec<Turn>) -> Output {

@@ -1,13 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A large work tree is staged in budgeted steps that keep their progress.
 
 use std::path::Path;
 use std::time::Instant;
 
-use pi_ext_rewind::Staged;
-use pi_ext_rewind::config::Config;
-use pi_ext_rewind::git::{ShadowRepo, Taken};
-use pi_ext_rewind::state::Session;
-use pi_ext_rewind::testdir::TestDir;
+use pi_rust_rewind::Staged;
+use pi_rust_rewind::config::Config;
+use pi_rust_rewind::git::{ShadowRepo, Taken};
+use pi_rust_rewind::state::Session;
+use pi_rust_rewind::testdir::TestDir;
 
 fn fill(dir: &Path, count: usize) {
     for i in 0..count {

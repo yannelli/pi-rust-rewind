@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! `--describe`: the `ayu` setting, the `rewind.json` files, and `/rewind` usage.
 
 use pi_ext_sdk::prelude::*;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;

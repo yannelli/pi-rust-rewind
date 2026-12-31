@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Cross-process lock on a checkpoint storage directory: one file per lock generation in
 //! `<storage>/.pi-checkpoint-lock/`; takers `create_new` the next one, so one taker wins.
 

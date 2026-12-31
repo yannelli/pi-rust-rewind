@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::path::Path;
 use std::time::Duration;
 
-use pi_ext_rewind::testdir::TestDir;
+use pi_rust_rewind::testdir::TestDir;
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
@@ -18,7 +20,7 @@ impl Host {
     fn start() -> Self {
         let (host_side, ext_side) = tokio::io::duplex(256 * 1024);
         let (read, write) = tokio::io::split(ext_side);
-        tokio::spawn(pi_ext_rewind::extension().serve(read, write));
+        tokio::spawn(pi_rust_rewind::extension().serve(read, write));
         let (read, writer) = tokio::io::split(host_side);
         Self {
             writer,

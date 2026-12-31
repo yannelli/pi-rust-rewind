@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Staging in batches: each batch updates the shadow index, so a first snapshot of a large
 //! work tree keeps its progress when the caller's deadline passes.
 

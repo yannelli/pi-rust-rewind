@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /// Built-in excludes of the upstream checkpoint engine.
 pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     ".git",

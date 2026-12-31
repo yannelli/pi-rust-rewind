@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::path::Path;
 use std::process::Command;
 
-use pi_ext_rewind::config::Config;
-use pi_ext_rewind::git::ShadowRepo;
-use pi_ext_rewind::testdir::TestDir;
+use pi_rust_rewind::config::Config;
+use pi_rust_rewind::git::ShadowRepo;
+use pi_rust_rewind::testdir::TestDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

@@ -1,14 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! rewind under the pi binary: a turn that writes a file records a checkpoint with one changed file.
 
-use pi_ext_e2e::{Run, Turn, cargo_bin, json, pi_bin_or_skip};
+use pi_ext_e2e::{Run, Turn, json, pi_bin_or_skip};
 
 #[test]
 fn turn_with_write_records_checkpoint() {
     if pi_bin_or_skip().is_none() {
         return;
     }
-    let output = Run::new(cargo_bin("pi-rust-ext", "pi-rust-ext"))
-        .args(["rewind"])
+    let output = Run::new(env!("CARGO_BIN_EXE_pi-rust-rewind"))
         .env("PI_EXT_LOG", "info")
         .turns([
             Turn::tool_call("write", json!({"path": "note.txt", "content": "hello\n"})),

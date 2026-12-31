@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A file git cannot store within the add timeout is skipped once and stays out of snapshots.
 
 use std::path::Path;
 use std::time::Duration;
 
-use pi_ext_rewind::config::Config;
-use pi_ext_rewind::state::Session;
-use pi_ext_rewind::testdir::TestDir;
+use pi_rust_rewind::config::Config;
+use pi_rust_rewind::state::Session;
+use pi_rust_rewind::testdir::TestDir;
 
 /// Incompressible bytes, so git spends real time compressing them.
 fn write_noise(path: &Path, bytes: usize) {

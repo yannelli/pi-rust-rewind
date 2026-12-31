@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pi_ext_rewind::config::Config;
-use pi_ext_rewind::lock::{STALE_AFTER, StorageLock, lock_dir};
-use pi_ext_rewind::state::Session;
-use pi_ext_rewind::testdir::TestDir;
+use pi_rust_rewind::config::Config;
+use pi_rust_rewind::lock::{STALE_AFTER, StorageLock, lock_dir};
+use pi_rust_rewind::state::Session;
+use pi_rust_rewind::testdir::TestDir;
 
 const SHORT: Duration = Duration::from_millis(300);
 

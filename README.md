@@ -1,8 +1,22 @@
-# pi-ext-rewind
+# pi-rust-rewind
 
-Created 2026-10-29. Last updated 2026-11-04.
+Per-turn git checkpoints of the workspace for the [pi-rust](https://github.com/yannelli/pi-rust) coding agent, and `/rewind` to restore code, conversation, or both.
 
-Per-turn git checkpoints of the workspace, and `/rewind` to restore code, conversation, or both. Port of `@ayulab/pi-rewind` 0.4.6 on the pi-rust native extension SDK. Run it as `pi-rust-ext rewind`.
+This is a Rust port of [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind/v/0.4.6) 0.4.6 by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. It has the same license, [GPL-3.0-or-later](LICENSE). For upstream pi, use the original.
+
+## Install
+
+```sh
+pi install marketplace:rewind
+```
+
+To build it from source, which needs [Rust](https://rustup.rs):
+
+```sh
+pi install git:github.com/yannelli/pi-rust-rewind
+```
+
+The extension needs `git`.
 
 ## How it works
 
@@ -54,10 +68,23 @@ Values of `stageBudgetSeconds` and `gitTimeoutSeconds` that are not positive num
 
 When `ctx.isProjectTrusted` is false, the extension ignores `restoreOnResume`, `restoreOnFork`, `restoreOnClone`, and `restoreOnTree: "always"` from the merged pi settings and `<cwd>/.pi/ext/rewind.json`, and shows a warning. The same keys from `<agentDir>/settings.json` `ayu` and `<agentDir>/ext/rewind.json` still apply.
 
-## Not ported
+## Differences from the original
 
-- The `/checkpoint` storage manager overlay.
+- The `/checkpoint` storage manager overlay is not ported.
+- Staging runs in batches with a time budget, and files that git cannot store in time are left out (`checkpoint.stageBudgetSeconds`, `checkpoint.gitTimeoutSeconds`).
+- Settings are also read from `ext/rewind.json` files, and restore settings of an untrusted project are ignored.
+- Checkpoints are in `<agentDir>/ext/rewind/sessions/`, and the storage lock works across processes in a different way.
 
-## Tests
+## Development
 
-`cargo test -p pi-ext-rewind`: unit tests (config merge, trust filter, checkpoint parsing, numstat, nested repos), shadow git tests on temp repos (the user's HEAD, index, status, and refs stay the same), budgeted staging (`tests/budget.rs`) and the git timeout skip (`tests/slow_file.rs`), protocol tests against an in-memory host (`/rewind` and `/tree` sync), and an e2e test under the dev pi binary (`PI_BIN`).
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+The tests cover config merging and project trust, shadow git on temporary repositories (the user's HEAD, index, status, and refs stay the same), budgeted staging, the storage lock, and the protocol with an in-memory host. The tests in `tests/e2e.rs` and `tests/warnings.rs` run with a real pi when `PI_BIN` is set.
+
+## License
+
+[GPL-3.0-or-later](LICENSE). [NOTICE](NOTICE) has the copyright holders.

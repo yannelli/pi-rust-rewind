@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Per-turn shadow git checkpoints of the workspace and `/rewind`.
 
 use std::process::ExitCode;
@@ -37,6 +39,7 @@ pub fn extension() -> Extension {
     let on_input = state.clone();
     let on_compact = state.clone();
     Extension::new("rewind")
+        .description(include_str!("../describe.json"))
         .command(
             "rewind",
             "Restore code, conversation, or both to an earlier turn",
