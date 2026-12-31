@@ -38,7 +38,9 @@ pub fn nested_repos(root: &Path, patterns: &[String]) -> Vec<String> {
             let path = entry.path();
             if path.join(".git").exists() {
                 if let Ok(relative) = path.strip_prefix(root) {
-                    found.push(format!("/{}/", relative.to_string_lossy()));
+                    let names: Vec<_> =
+                        relative.iter().map(|name| name.to_string_lossy()).collect();
+                    found.push(format!("/{}/", names.join("/")));
                 }
             } else if depth < MAX_DEPTH {
                 stack.push((path, depth + 1));

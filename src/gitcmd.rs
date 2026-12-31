@@ -20,9 +20,15 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_COMMON_DIR",
 ];
 
+/// `path` as a git argument. Git does not take the verbatim form of Windows drive paths.
 pub fn path_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| Error::msg(format!("path is not UTF-8: {}", path.display())))
+    let text = path
+        .to_str()
+        .ok_or_else(|| Error::msg(format!("path is not UTF-8: {}", path.display())))?;
+    let drive = text
+        .strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
+    Ok(drive.unwrap_or(text))
 }
 
 pub async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
@@ -86,5 +92,21 @@ pub async fn git_output_within(
     match tokio::time::timeout(limit, run).await {
         Ok(output) => Ok(Some(output?)),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn drive_paths_lose_the_verbatim_prefix() {
+        for (path, expected) in [
+            (r"\\?\C:\work", r"C:\work"),
+            (r"\\?\UNC\host\share", r"\\?\UNC\host\share"),
+            ("/work", "/work"),
+        ] {
+            assert_eq!(path_str(Path::new(path)).unwrap(), expected);
+        }
     }
 }
