@@ -268,23 +268,33 @@ def main():
     parser.add_argument("args", nargs="*", help="arguments of the program, after --")
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--baseline", help="compare another build, alternating which runs first")
     parser.add_argument("--rewind", action="store_true",
                         help="also verify restore, undo, the picker and a shared store")
     options = parser.parse_intermixed_args()
     if options.files < 8 or options.rounds < 1:
         parser.error("use at least 8 files and 1 round")
-    command = [os.path.abspath(options.program), *options.args]
-    waits = {}
+    programs = [options.baseline, options.program] if options.baseline else [options.program]
+    waits = {program: {} for program in programs}
+    stores = {program: [] for program in programs}
     for _ in range(options.rounds):
-        round_waits, store, work = run(command, options.files, options.rewind)
-        for case, values in round_waits.items():
-            waits.setdefault(case, []).extend(values)
+        for program in programs:
+            command = [os.path.abspath(program), *options.args]
+            times, store, work = run(command, options.files, options.rewind)
+            stores[program].append(store)
+            for case, values in times.items():
+                waits[program].setdefault(case, []).extend(values)
+        programs.reverse()
+
     unit = "MiB allocated" if hasattr(os.stat_result, "st_blocks") else "MiB of content"
     print(f"{options.files} files, {work:.1f} {unit}, {options.rounds} rounds")
-    print(f"{'case':<52}{'median':>10}{'max':>10}")
-    for case, values in waits.items():
-        print(f"{case:<52}{statistics.median(values):>7.1f} ms{max(values):>7.1f} ms")
-    print(f"{'store after two sessions':<52}{store:>7.1f} {unit}")
+    for program, cases in waits.items():
+        if options.baseline:
+            print(program)
+        print(f"{'case':<52}{'median':>10}{'max':>10}")
+        for case, values in cases.items():
+            print(f"{case:<52}{statistics.median(values):>7.1f} ms{max(values):>7.1f} ms")
+        print(f"{'store after two sessions':<52}{statistics.median(stores[program]):>7.1f} {unit}")
 
 
 if __name__ == "__main__":

@@ -158,7 +158,7 @@ python3 scripts/bench.py target/release/pi-rust-rewind --rewind
 
 The benchmark uses a temporary Git project with 20,000 files. `--rewind` also checks restore and undo, opens a second project in the same store, lists 1,000 repeated prompts and rescans a recent 16 MiB file. On Windows use `python` and `target/release/pi-rust-rewind.exe`.
 
-To compare two snapshot engine builds on Linux, macOS and Windows, run the CI workflow on the branch to measure. Enter the earlier commit in `baseline`. Each runner measures both builds with 4,000 files for three rounds.
+To compare locally, add `--baseline /path/to/earlier/build`. For Linux, macOS and Windows, run the CI workflow on the branch to measure. Enter the earlier snapshot engine commit in `baseline`. This runs a release comparison instead of the debug test suite. Each runner measures both builds with 4,000 files for six rounds, alternating which runs first.
 
 [DESIGN.md](DESIGN.md) describes the snapshots, the store, and the rules for restores.
 

@@ -40,7 +40,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked --no-fail-fast
+      - if: inputs.baseline == ''
+        run: cargo test --locked --no-fail-fast
       - name: Check out the benchmark baseline
         if: inputs.baseline != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,13 +61,11 @@ jobs:
           if [[ -d baseline/.git ]]; then
             cargo build --release --locked --manifest-path baseline/Cargo.toml
             cargo build --release --locked
-            for program in "baseline/target/release/$bin" "target/release/$bin"; do
-              echo "$program"
-              "$python" scripts/bench.py "$program" --rewind --files 4000 --rounds 3
-            done
+            "$python" scripts/bench.py "target/release/$bin" --baseline "baseline/target/release/$bin" \
+              --rewind --files 4000 --rounds 6
           else
             "$python" scripts/bench.py "target/debug/$bin" --rewind --files 128 --rounds 1
           fi
       # The file access that Windows uses, with the tests that need Unix.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && inputs.baseline == ''
         run: cargo test --locked --no-fail-fast --lib --features portable-dir
