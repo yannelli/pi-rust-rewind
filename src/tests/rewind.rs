@@ -246,7 +246,9 @@ fn leave_unfinished_restore(pi: &Pi) {
         undo,
         target,
         plan,
+        session: None,
         previous: None,
+        newest: None,
     };
     let files = JournalFiles::new(&pi.store(), &workspace::key(&work)).unwrap();
     files.write(&journal).unwrap();
@@ -280,7 +282,8 @@ async fn a_restore_that_a_crash_cut_off_is_offered() {
         pi.rewind([Answer::Dismiss]).await;
         let first = &pi.options(0)[0];
         let has_undo = first.starts_with("Undo the last file restore");
-        assert_eq!(has_undo, choice != "Undo the restore", "{first}");
+        // The crash came before the first change, so keeping the files leaves nothing to undo.
+        assert_eq!(has_undo, choice == "Finish the restore", "{first}");
         pi.finish().await;
     }
 }

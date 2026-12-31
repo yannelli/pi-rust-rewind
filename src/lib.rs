@@ -9,6 +9,7 @@ mod engine;
 mod events;
 mod history;
 mod legacy;
+mod restores;
 mod session;
 #[cfg(test)]
 mod tests;

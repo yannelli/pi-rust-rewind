@@ -55,6 +55,12 @@ impl Session {
             .previous_session_file
             .filter(|_| is_fork)
             .map(PathBuf::from);
+        if is_fork {
+            // Before this session restores anything itself.
+            self.inherit().await;
+        }
+        // The last process of this session can have died in the middle of a run.
+        self.settle_newest(self.config.stage_budget).await;
         let session = self.clone();
         tokio::spawn(async move {
             session.adopt_snapshots().await;
@@ -105,18 +111,25 @@ impl Session {
         is_on.then_some(fork.files)
     }
 
-    /// Names the snapshots of the session in its list: a fork, a copied file, and a moved file
-    /// have checkpoints that the list of another session names.
+    /// Takes over the checkpoints and the newest files of the session that this one is a fork of.
+    async fn inherit(&self) {
+        let parent = self.navigation().parent.clone();
+        let Some(parent) = parent.as_ref().and_then(|file| file.to_str()) else {
+            return;
+        };
+        let (key, parent) = (self.key.clone(), SessionKey::new(Some(parent), ""));
+        let inherited = self.with_engine(move |engine| engine.sessions.inherit(&key, &parent));
+        if let Ok(Err(err)) = inherited.await {
+            pi_ext_sdk::warn!("cannot read the checkpoints of the parent session: {err}");
+        }
+    }
+
+    /// Names the snapshots of the session in its list: a copied or moved session file has
+    /// checkpoints that the list of another session names.
     async fn adopt_snapshots(&self) {
-        let (key, parent) = (self.key.clone(), self.navigation().parent.clone());
-        let is_known = self.with_engine(move |engine| {
-            let parent = parent.as_ref().and_then(|file| file.to_str());
-            if let Some(parent) = parent {
-                let parent = SessionKey::new(Some(parent), "");
-                let _ = engine.sessions.inherit(&key, &parent);
-            }
-            matches!(engine.sessions.read(&key), Ok(Some(_)))
-        });
+        let key = self.key.clone();
+        let is_known =
+            self.with_engine(move |engine| matches!(engine.sessions.read(&key), Ok(Some(_))));
         if is_known.await.unwrap_or(true) {
             return;
         }
@@ -151,9 +164,12 @@ impl Session {
         let Some(target) = target.as_deref().or(leaf) else {
             return Ok(());
         };
+        let newest = self.newest().await.map(|newest| newest.files);
         let history = self.history().await?;
         let files = match history.user_message(target) {
-            Some(_) => history.branch_through(target).files_at(target).cloned(),
+            Some(_) => history
+                .branch_through(target)
+                .files_or_newest(target, newest),
             None => history.branch_to(target).files_at_end().cloned(),
         };
         match files {
@@ -179,9 +195,10 @@ impl Session {
         if !self.config.enabled || !is_on {
             return Ok(());
         }
+        let newest = self.newest().await.map(|newest| newest.files);
         let history = self.history().await?;
         let files = match position {
-            Position::Before => history.branch_through(entry).files_at(entry).cloned(),
+            Position::Before => history.branch_through(entry).files_or_newest(entry, newest),
             Position::At => history.branch_to(entry).files_at_end().cloned(),
         };
         self.navigation().fork = files.map(|files| Fork { position, files });

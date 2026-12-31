@@ -6,6 +6,7 @@ mod coverage;
 mod failures;
 mod kills;
 mod locks;
+mod newest;
 mod random;
 mod restores;
 mod safety;
@@ -121,6 +122,10 @@ impl World {
     pub fn undo(&self) -> ObjectId {
         let list = self.engine.sessions.read(&self.session).unwrap().unwrap();
         list.last_restore.unwrap().undo
+    }
+
+    pub fn newest(&self) -> Option<ObjectId> {
+        Some(self.engine.newest(&self.session).unwrap()?.files)
     }
 
     /// Changes what the last scan knows about the only file of the workspace.

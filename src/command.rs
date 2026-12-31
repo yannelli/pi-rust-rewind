@@ -1,24 +1,18 @@
 //! `/rewind`: choose a message, then what goes back to it.
 
-use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use pi_ext_sdk::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::NAME;
 use crate::engine::apply::Goal;
 use crate::engine::id::ObjectId;
-use crate::engine::plan::Target;
-use crate::engine::restore::{Report, now_millis};
-use crate::engine::sessions::LastRestore;
+use crate::engine::restore::now_millis;
 use crate::history::{Source, UserMessage};
+use crate::restores::Files;
 use crate::session::Session;
 use crate::text;
 
-/// Work that takes longer shows a status.
-const QUIET: Duration = Duration::from_millis(300);
 /// Columns of a line in the list when pi does not know the width of the client.
 const WIDTH: usize = 100;
 /// Columns that pi needs around an option.
@@ -26,7 +20,10 @@ const MARGIN: usize = 6;
 
 /// What the user picks in the first dialog.
 enum Pick {
-    UndoLastRestore(LastRestore),
+    /// The files before the last restore.
+    LastRestore(ObjectId),
+    /// The files before the first restore since the last run that changed files.
+    Newest(ObjectId),
     Message {
         message: UserMessage,
         files: Option<Source>,
@@ -38,12 +35,6 @@ enum Part {
     FilesAndChat,
     FilesOnly,
     ChatOnly,
-}
-
-/// The files of the chosen message, or why there is nothing to restore.
-enum Files {
-    Available(Target, Report),
-    Nothing(String),
 }
 
 impl Session {
@@ -63,7 +54,14 @@ impl Session {
         }
         match self.pick().await? {
             None => Ok(()),
-            Some(Pick::UndoLastRestore(last)) => self.undo(&last).await,
+            Some(Pick::LastRestore(files)) => {
+                self.restore_if_wanted(files, "Undo the last file restore?")
+                    .await
+            }
+            Some(Pick::Newest(files)) => {
+                self.restore_if_wanted(files, "Go back to the newest files?")
+                    .await
+            }
             Some(Pick::Message { message, files }) => self.go_back(&message, files).await,
         }
     }
@@ -122,19 +120,29 @@ impl Session {
 
         let mut picks = Vec::new();
         let mut options = Vec::new();
-        if let Some(last) = self.last_restore().await {
-            options.push(format!(
-                "Undo the last file restore ({})",
-                text::age(last.at, now)
-            ));
-            picks.push(Pick::UndoLastRestore(last));
+        let last = self.last_restore().await;
+        let newest = self.newest().await;
+        if let Some(last) = &last {
+            let age = text::age(last.at, now);
+            options.push(format!("Undo the last file restore ({age})"));
+            picks.push(Pick::LastRestore(last.undo));
         }
+        if let Some(newest) = &newest
+            && self.is_out_of_reach(newest, last.as_ref()).await?
+        {
+            let age = text::age(newest.at, now);
+            options.push(format!(
+                "The newest files, from before the first restore ({age})"
+            ));
+            picks.push(Pick::Newest(newest.files));
+        }
+        let newest = newest.map(|newest| newest.files);
         for message in branch.user_messages().rev() {
             let checkpoints = branch.checkpoints(&message.id);
             options.push(text::message_option(message, checkpoints, now, width));
             picks.push(Pick::Message {
                 message: message.clone(),
-                files: branch.files_at(&message.id).cloned(),
+                files: branch.files_or_newest(&message.id, newest),
             });
         }
         if picks.is_empty() {
@@ -156,33 +164,6 @@ impl Session {
             .snapshot()
             .and_then(|snapshot| snapshot.terminal_width);
         columns.map_or(WIDTH, |columns| (columns as usize).saturating_sub(MARGIN))
-    }
-
-    async fn last_restore(&self) -> Option<LastRestore> {
-        if !self.config.enabled {
-            return None;
-        }
-        let key = self.key.clone();
-        let list = self
-            .with_engine(move |engine| engine.sessions.read(&key))
-            .await;
-        list.ok()?.ok()??.last_restore
-    }
-
-    /// The files can have changed since the last restore, so this shows what will happen too.
-    async fn undo(&self, last: &LastRestore) -> Result<()> {
-        let undo = Source::Snapshot(last.undo);
-        match self.busy(self.compare(Some(undo))).await? {
-            Files::Nothing(why) => self.host.notify_info(why).await,
-            Files::Available(target, report) => {
-                let question = format!("{}.", text::counts(report.counts));
-                let title = "Undo the last file restore?";
-                match self.host.confirm(title, &question).await? {
-                    true => self.restore(target, report.plan).await.map(drop),
-                    false => Ok(()),
-                }
-            }
-        }
     }
 
     async fn go_back(&self, message: &UserMessage, files: Option<Source>) -> Result<()> {
@@ -221,68 +202,6 @@ impl Session {
             self.move_chat(message).await?;
         }
         Ok(())
-    }
-
-    /// Shows a status while slow work runs.
-    async fn busy<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let mut work = pin!(work);
-        tokio::select! {
-            result = &mut work => return result,
-            () = tokio::time::sleep(QUIET) => {}
-        }
-        self.host.set_status(NAME, Some("Reading files…")).await?;
-        let result = work.await;
-        self.host.set_status(NAME, None).await?;
-        result
-    }
-
-    /// Compares the workspace with the files at a message.
-    async fn compare(&self, files: Option<Source>) -> Result<Files> {
-        let nothing = |why: String| Ok(Files::Nothing(why));
-        if !self.config.enabled {
-            return nothing("File checkpoints are turned off.".to_owned());
-        }
-        if let Err(why) = &self.engine {
-            return nothing(format!("There are no file checkpoints: {why}."));
-        }
-        let Some(files) = files else {
-            return nothing("No checkpoint since then has file changes.".to_owned());
-        };
-        let target = match self.target(&files).await {
-            Ok(target) => target,
-            Err(why) => return nothing(format!("The files are not available: {why}.")),
-        };
-        let preview = {
-            let target = target.clone();
-            self.with_engine(move |engine| engine.preview(&target))
-                .await?
-        };
-        match preview {
-            Ok(report) if report.counts.total() > 0 => Ok(Files::Available(target, report)),
-            Ok(_) => nothing("The files already match.".to_owned()),
-            Err(err) => nothing(format!("The files are not available: {err}")),
-        }
-    }
-
-    /// Restores files and tells the user how it went. `plan` is what the user agreed to. Returns
-    /// whether it worked.
-    pub async fn restore(&self, target: Target, plan: Option<ObjectId>) -> Result<bool> {
-        let key = self.key.clone();
-        let restore = self.with_engine(move |engine| engine.restore(&key, &target, plan));
-        let restored = self.busy(restore).await?;
-        match restored {
-            Ok(report) => {
-                let text = format!("{} /rewind can undo it.", text::restored(&report));
-                self.host.notify_info(text).await?;
-                Ok(true)
-            }
-            Err(err) => {
-                self.host
-                    .notify_error(format!("The files were not restored. {err}"))
-                    .await?;
-                Ok(false)
-            }
-        }
     }
 
     /// Moves the chat before the message and puts its text in the editor.

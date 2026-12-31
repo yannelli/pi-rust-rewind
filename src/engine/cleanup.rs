@@ -16,7 +16,7 @@ use super::id::ObjectId;
 use super::journal::{self, Journal};
 use super::node::Item;
 use super::restore::now_millis;
-use super::sessions::{self, SessionList};
+use super::sessions::{self, Newest, SessionList};
 use super::store::{ObjectError, Store, object_id};
 
 pub const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -103,6 +103,7 @@ impl Cleanup<'_> {
                     workspaces.insert(list.workspace_key);
                     roots.extend(list.snapshots);
                     roots.extend(list.last_restore.map(|restore| restore.undo));
+                    roots.extend(list.newest.iter().flat_map(objects_of));
                 }
                 None => cleaned.lists += 1,
             }
@@ -121,6 +122,7 @@ impl Cleanup<'_> {
         for file in json_files(&journal::dir(self.store.root()))? {
             if let Some(journal) = files::read_json::<Journal>(&file)? {
                 roots.extend([journal.undo, journal.target]);
+                roots.extend(journal.newest.iter().flat_map(objects_of));
             }
         }
         Ok(roots)
@@ -232,6 +234,10 @@ impl Cleanup<'_> {
         }
         Ok(())
     }
+}
+
+fn objects_of(newest: &Newest) -> impl Iterator<Item = ObjectId> + use<> {
+    [newest.files].into_iter().chain(newest.open_run)
 }
 
 /// The files in `dir`; none when it does not exist.

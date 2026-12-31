@@ -332,3 +332,32 @@ fn an_aborted_run_has_a_checkpoint() {
     assert_eq!(scene.read("a.txt").as_deref(), Some("one"));
     pi.quit();
 }
+
+#[test]
+fn the_newest_files_stay_in_reach() {
+    let turns = [
+        write_tool("a.txt", "one"),
+        Turn::text("done"),
+        write_tool("a.txt", "two"),
+        Turn::text("done"),
+        Turn::text("only text"),
+    ];
+    let Some(scene) = Scene::new(turns) else {
+        return;
+    };
+    let mut pi = scene.start(&[]);
+    for prompt in ["first", "second", "chat"] {
+        pi.prompt(prompt);
+    }
+    std::fs::write(scene.root.path().join("work/a.txt"), "by hand").unwrap();
+    pi.rewind(&["second (", "Files only (1 changed)"]);
+    pi.rewind(&["first (", "Files only (1 deleted)"]);
+    pi.quit();
+    let mut pi = scene.start(&["--continue"]);
+    pi.rewind(&["The newest files", "yes"]);
+    assert_eq!(scene.read("a.txt").as_deref(), Some("by hand"));
+    pi.rewind(&["first (", "Files only (1 deleted)"]);
+    pi.rewind(&["chat (", "Files only (1 created)"]);
+    assert_eq!(scene.read("a.txt").as_deref(), Some("by hand"));
+    pi.quit();
+}

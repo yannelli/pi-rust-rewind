@@ -112,7 +112,30 @@ impl Change {
     }
 }
 
+/// How far a restore that a crash cut off has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Some path is not as it was before the restore.
+    pub has_begun: bool,
+    /// Some path of the plan has neither its old nor its new content.
+    pub is_foreign: bool,
+}
+
 impl Apply<'_> {
+    pub fn progress(&self) -> Result<Progress, Failure> {
+        let plan = &self.journal.plan;
+        let mut look = self.looks(plan);
+        let mut progress = Progress::default();
+        for change in &plan.changes {
+            let content = look.at(&change.path).at(&change.path)?.content;
+            let is = |known: &Content| content.is_some_and(|content| content.agrees_with(known));
+            let is_old = is(&change.from);
+            progress.has_begun |= !is_old;
+            progress.is_foreign |= !is_old && !is(&change.to);
+        }
+        Ok(progress)
+    }
+
     /// Brings every path of the plan to the goal. Returns the paths that stay as they are
     /// because someone else changed them.
     pub fn run(&self, goal: Goal, foreign: Foreign) -> Result<Vec<RelPath>, Failure> {

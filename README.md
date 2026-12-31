@@ -28,6 +28,7 @@ When the chat goes back, the text of the message returns to the editor.
 `/rewind` also offers:
 
 - **Undo the last file restore**. It brings back the files as they were before the last restore of the session.
+- **The newest files**, when the undo does not lead to them. They are the files as they were before the first restore, with your own edits. They stay in reach through any number of restores, until a turn changes files again. A message at the end of the session, without file changes after it, leads to them too.
 - **Finish** or **undo** a restore that a crash cut off.
 
 A restore stops before it changes anything when the store misses a file or the disk is full. When a later step fails, or another program changes a file in the meantime, it puts the files back.

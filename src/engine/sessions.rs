@@ -13,7 +13,7 @@ use super::id::ObjectId;
 const VERSION: u32 = 1;
 
 /// Names the list of one session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionKey {
     name: String,
     file: Option<String>,
@@ -30,6 +30,8 @@ pub struct SessionList {
     pub snapshots: BTreeSet<ObjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_restore: Option<LastRestore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest: Option<Newest>,
     /// When cleanup first found no session file, in Unix milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_since: Option<u64>,
@@ -39,8 +41,33 @@ pub struct SessionList {
 pub struct LastRestore {
     /// The files before the restore.
     pub undo: ObjectId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<ObjectId>,
     /// When it ran, in Unix milliseconds.
     pub at: u64,
+}
+
+/// The files right before the first restore since the last run that changed files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Newest {
+    pub files: ObjectId,
+    /// When that restore ran, in Unix milliseconds.
+    pub at: u64,
+    /// The files before a run whose end is not noted. When it changed files, these files are not
+    /// the newest any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_run: Option<ObjectId>,
+}
+
+impl Newest {
+    pub fn new(files: ObjectId, at: u64) -> Newest {
+        Newest {
+            files,
+            at,
+            open_run: None,
+        }
+    }
 }
 
 impl SessionKey {
@@ -143,10 +170,13 @@ impl Sessions {
         self.update(key, |list| list.snapshots.extend(snapshots))
     }
 
-    /// A fork has the checkpoints of its parent.
+    /// A fork has the checkpoints and the newest files of its parent.
     pub fn inherit(&self, key: &SessionKey, parent: &SessionKey) -> io::Result<()> {
         match self.read(parent)? {
-            Some(parent) => self.update(key, |list| list.snapshots.extend(&parent.snapshots)),
+            Some(parent) => self.update(key, |list| {
+                list.snapshots.extend(&parent.snapshots);
+                list.newest = list.newest.take().or(parent.newest);
+            }),
             None => Ok(()),
         }
     }
@@ -172,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_inherits_the_snapshots_but_not_the_last_restore() {
+    fn a_fork_inherits_all_but_the_last_restore() {
         let temp = TempDir::new().unwrap();
         let sessions = Sessions::open(temp.path(), Path::new("/w"), "k").unwrap();
         let (parent, fork) = (
@@ -183,15 +213,21 @@ mod tests {
         sessions.add(&parent, &ids).unwrap();
         let undo = LastRestore {
             undo: ids[0],
+            target: None,
             at: 1,
         };
+        let newest = Newest::new(ids[1], 1);
         sessions
-            .update(&parent, |list| list.last_restore = Some(undo))
+            .update(&parent, |list| {
+                list.last_restore = Some(undo);
+                list.newest = Some(newest.clone());
+            })
             .unwrap();
         sessions.add(&fork, &[ObjectId::of(b"3")]).unwrap();
         sessions.inherit(&fork, &parent).unwrap();
         let list = sessions.read(&fork).unwrap().unwrap();
         assert_eq!((list.snapshots.len(), list.last_restore), (3, None));
+        assert_eq!(list.newest, Some(newest));
         assert_eq!(list.session_file.as_deref(), Some("/s/b.jsonl"));
     }
 

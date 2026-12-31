@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::files::{self, Durability};
 use super::id::ObjectId;
 use super::plan::Plan;
-use super::sessions::LastRestore;
+use super::sessions::{LastRestore, Newest, SessionKey};
 
 /// How long a restore waits for the snapshots of other pi processes in the workspace.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -27,9 +27,12 @@ pub struct Journal {
     pub undo: ObjectId,
     pub target: ObjectId,
     pub plan: Plan,
+    /// The session that restores.
+    pub session: Option<SessionKey>,
     /// What `/rewind` offered to undo before this restore.
-    #[serde(default)]
     pub previous: Option<LastRestore>,
+    /// The newest files of the session before this restore.
+    pub newest: Option<Newest>,
 }
 
 /// The journal of one workspace, its lock, and the mark that the changes began.

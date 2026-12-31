@@ -88,6 +88,9 @@ impl Session {
             return;
         }
         let Some(engine) = self.turn_engine().await else {
+            // The run can still change files that a restore left there.
+            self.note_run(|engine, key| engine.run_begins(key, None))
+                .await;
             return;
         };
         let deadline = Instant::now() + self.config.stage_budget;
@@ -116,6 +119,9 @@ impl Session {
             true => Err(NoSnapshot::TooSlow),
             false => self.snapshot(engine, deadline).await,
         };
+        let before = snapshot.as_ref().ok().copied();
+        self.note_run(move |engine, key| engine.run_begins(key, before))
+            .await;
         state.phase = match snapshot {
             Ok(before) => {
                 self.turns.is_open.store(true, Ordering::Release);
@@ -191,13 +197,17 @@ impl Session {
     /// longer than `limit` goes on in the background.
     pub async fn end_run(self: &Arc<Session>, limit: Duration) {
         let (true, Ok(engine)) = (self.takes_snapshots(), &self.engine) else {
-            return;
+            return self.settle_newest(limit).await;
         };
         let deadline = Instant::now() + limit;
         let mut state = self.turns.state.lock().await;
-        if let Phase::Open(turn) = std::mem::take(&mut state.phase) {
-            self.turns.is_open.store(false, Ordering::Release);
-            state.late = Some(self.end_turn(engine.clone(), turn));
+        match std::mem::take(&mut state.phase) {
+            Phase::Untouched => {}
+            Phase::Skipped => return self.settle_newest(limit).await,
+            Phase::Open(turn) => {
+                self.turns.is_open.store(false, Ordering::Release);
+                state.late = Some(self.end_turn(engine.clone(), turn));
+            }
         }
         let Some(late) = &mut state.late else { return };
         if late.wait(deadline).await {

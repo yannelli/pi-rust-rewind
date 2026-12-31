@@ -149,22 +149,32 @@ impl History {
         path
     }
 
-    /// The branch that goes through `id` to the newest entry below it.
-    pub fn branch_through(&self, id: &str) -> Branch<'_> {
-        let mut below: HashSet<&str> = HashSet::from([id]);
-        let mut leaf = id;
+    /// The entries below `id` on every branch, in the order of the session file.
+    fn below(&self, id: &str) -> Vec<&Entry> {
+        let mut known: HashSet<&str> = HashSet::from([id]);
+        let mut below = Vec::new();
         for entry in &self.entries {
             // An entry always comes after its parent.
-            if entry
-                .parent
-                .as_deref()
-                .is_some_and(|parent| below.contains(parent))
-            {
-                below.insert(&entry.id);
-                leaf = &entry.id;
+            let parent = entry.parent.as_deref();
+            if parent.is_some_and(|parent| known.contains(parent)) {
+                known.insert(&entry.id);
+                below.push(entry);
             }
         }
-        self.branch_to(leaf)
+        below
+    }
+
+    /// The branch that goes through `id` to the newest entry below it.
+    pub fn branch_through(&self, id: &str) -> Branch<'_> {
+        let below = self.below(id);
+        self.branch_to(below.last().map_or(id, |entry| &entry.id))
+    }
+
+    /// The state before the first run below `id`, on any branch, that changed files.
+    fn files_below(&self, id: &str) -> Option<&Source> {
+        let users = self.below(id).into_iter().filter(|e| e.user.is_some());
+        let mut first = users.filter_map(|user| self.checkpoints.get(&user.id)?.first());
+        first.find_map(|checkpoint| checkpoint.before.as_ref())
     }
 
     pub fn branch_to(&self, leaf: &str) -> Branch<'_> {
@@ -203,6 +213,16 @@ impl<'a> Branch<'a> {
         messages
             .filter_map(|message| self.checkpoints(&message.id).first())
             .find_map(|checkpoint| checkpoint.before.as_ref())
+    }
+
+    /// Like [`Branch::files_at`] in a session with newest files: a message that has no run with
+    /// changes after it has them. A run below the message on another branch also came after it.
+    pub fn files_or_newest(&self, user: &str, newest: Option<ObjectId>) -> Option<Source> {
+        let files = self.files_at(user).cloned();
+        files.or_else(|| {
+            let newest = Source::Snapshot(newest?);
+            Some(self.history.files_below(user).cloned().unwrap_or(newest))
+        })
     }
 
     /// The files at the end of the branch: the state after its last checkpoint.

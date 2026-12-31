@@ -62,15 +62,37 @@ The session entry has the custom type `rewind-turn`:
 
 ## The state of an earlier turn
 
-The files at a user message are the `before` of the first checkpoint at or after that message on the branch. Without one, no turn since then changed files, and there is nothing to restore.
+The files at a user message are the `before` of the first checkpoint at or after that message on the branch. Without one, no turn since then changed files. The message then has the newest files of the session, see below. Without newest files there is nothing to restore. It never falls back to the `after` of an older checkpoint, because that could throw away edits made by hand.
 
 - A checkpoint belongs to its user message by `userEntryId`, wherever the entry is. A user who moves in the tree to the last answer of a turn leaves the entry of that turn beside the new branch.
 - Several entries can name the same user message, because a retry or a notification starts another run without a new message. For the files at the message, the first one counts: its `before` is the state when the user sent the message. For the end of a branch, the last one on the branch counts.
 
+## Newest files
+
+After two restores in a row, the undo leads only to the state between them. The newest files keep the state before the first one in reach.
+
+- They are the workspace right before the first file restore since the last run that changed files: the undo snapshot of that restore, so they have the edits that the user made by hand.
+- Later restores and undos do not replace them. A restore that was refused or rolled back does not set them.
+- A run that changes files ends them, because its own checkpoint is newer. A run without changes does not.
+- A message without a checkpoint at or after it has them. A run below the message on another branch also came after it: when only such a run changed files, the message has the `before` of that run, not the newest files. Otherwise, going back to a turn and then to a question before it would bring newer files.
+- When the workspace differs from them and the undo of the last restore leads elsewhere, the first dialog has an option for them.
+- They belong to one session and are in its list, so they survive a restart and count as used for the cleanup.
+
+A run whose end nobody noted needs a decision: pi was killed, the snapshot was too slow, or checkpoints are off. Before its first tool that can change files, the list gets the id of the files at that moment (`openRun`), or of the target of the last restore when there is no snapshot. At the end of the run or the next start of the session, the files are compared with it. When they differ, the run ended the newest files. This costs nothing in a session without newest files.
+
+How the other restores fit:
+
+- Restores on a resume, a fork, a clone, or a move in the tree are file restores. They set and keep the newest files as those of `/rewind` do.
+- A move in the tree to a user message, and a fork before one, use the files of that message by the rule above.
+- An answer, a resume, and a clone name the end of a branch. They have the `after` of its last checkpoint as before, also when there are newest files: it is the moment after that turn, and the newest files stay in reach.
+- A fork and a clone take the newest files of their parent along before they restore anything, because the user goes on with the same workspace. A new session, `pi --fork`, and another session in the same directory have none of them.
+
+Two limits follow from the rule. A message that the user sent after a restore also has the newest files, although the workspace was older then. And edits by hand after going back to the newest files are not in them; only the undo of the next restore has those.
+
 ## `/rewind`
 
-1. List the user messages of the current branch, newest first: the first line of the message shortened to fit, how long ago it was, and what its turn changed, for example `3 files: src/a.rs, src/b.rs, …`. Add an entry to undo the last restore when there is one.
-2. After a choice, compare the workspace with the target and offer what applies, with the effect in the text, for example `Files and chat (2 changed, 1 deleted)`, `Files only (…)`, `Chat only`. When the files already match, or are not available, offer only the chat and say why. An undo asks with the same counts, because the files can have changed since the restore.
+1. List the user messages of the current branch, newest first: the first line of the message shortened to fit, how long ago it was, and what its turn changed, for example `3 files: src/a.rs, src/b.rs, …`. Add an entry to undo the last restore when there is one, and one for the newest files when they are out of its reach.
+2. After a choice, compare the workspace with the target and offer what applies, with the effect in the text, for example `Files and chat (2 changed, 1 deleted)`, `Files only (…)`, `Chat only`. When the files already match, or are not available, offer only the chat and say why. An undo and the newest files ask with the same counts, because the files can have changed since the restore.
 3. Restore the files first, then the chat with `ctx.navigateTree(userEntryId, { summarize: false })` through `pi.call`, and put the message text back in the editor.
 4. A restore carries out only the plan that the user saw. When the files changed while the dialog was open, it refuses.
 5. When the file restore fails, say what happened and change nothing else. The chat goes back only when the user confirms it.
@@ -85,7 +107,7 @@ A restore compares the workspace with the target snapshot and plans three lists:
 2. Scan the workspace now. This is the undo snapshot. When it cannot complete, stop before any change. Restores do not use the turn budget.
 3. Plan against the target. Delete a path only when it is covered now, absent from the target, and not at or below a path that the target records as uncovered. Leave a path alone when it exists now but is uncovered, even when the target has content for it: no snapshot has its current content. Leave a directory that should become a file when it holds an uncovered path. The notice names what was left.
 4. Check that every object the plan needs exists and matches its id: the new content, and the old content for the way back. A damaged copy of something that is still in the workspace is made again. Otherwise stop before any change. Then sync these objects to the disk.
-5. Name the undo snapshot as the last restore of the session, and write a journal with the undo snapshot, the target, and the plan to the store. Remove the journal at the end.
+5. Write a journal with the undo snapshot, the target, the plan, the session, and what its list says about restores. Then name the undo snapshot in the list as the last restore, and as the newest files when there are none. Remove the journal at the end. The journal comes first, because it can correct the list after a crash. A rollback corrects the list before it removes the journal, for the same reason.
 6. Look at every path of the plan and hash what is there. A path that does not have the content of the scan stops the restore, also when its stat data is the same: a scan can miss a change, and here that would overwrite the only copy. The path must be in the directory listing with exactly its name, because on a file system that ignores case, `readme` also opens `README`.
 7. Prepare: write every new file and symlink under a temporary name (`.pi-rewind-…`) in the closest directory that exists before and after the restore. A full disk or a directory without write permission stops the restore here, before any change.
 8. Mark that the changes begin, then change names only: deletes, removed directories, new directories, writes, and the permission bits of new directories. Deletes come first to make room for a directory in the place of a file, and for names that differ only in case.
@@ -98,6 +120,12 @@ Every step opens the directories from the workspace down with `openat` and `O_NO
 ### After a crash
 
 A journal without an owner of the workspace lock is from a dead process. A lock counts as owned only when it lasts for 0.3 seconds, because a program that is being started holds a copy of it for a moment. At `session_start` it gives a notice, and nothing changes on its own. `/rewind` then offers to finish the restore, to undo it, or to keep the files as they are. Finishing and undoing use the paths of the plan only. A path that has neither the old nor the new content was changed after the crash and stays as it is.
+
+The answer goes to the list of the session that restored and to that of the session in which the user answers, which is often a new one:
+
+- Finish: the restore happened. When a run ended the newest files after the crash, they become the workspace right before the finish. This is written before the first change, so a second crash does not lose it.
+- Undo: the restore did not happen.
+- Keep: the restore happened when it changed any file, else not.
 
 A temporary file that a crash left is removed when its content is known: before the mark of step 8, each one is a copy from the store, and after it, its hash must be that of the old or the new content. Any other one is a file of the user from the last moment before the crash. It gets the name of its path with `.kept-1`, and the notice names it.
 
@@ -153,7 +181,7 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 | `id` | Changes when objects are removed |
 | `lock` | Snapshots and restores share it, cleanup owns it |
 | `scans/<workspace>` | The scan cache |
-| `sessions/<key>.json` | The snapshots that a session uses, the paths of its session file and its workspace, and its last restore |
+| `sessions/<key>.json` | The snapshots that a session uses, the paths of its session file and its workspace, its last restore, and its newest files |
 | `restores/<workspace>.*` | The journal, the mark of step 8, and the lock of a workspace |
 | `forks/<key>.json` | Notes for forked sessions |
 | `cleanup.json` | When the last cleanup ran, and since when no session was found for an old repository |
@@ -170,7 +198,7 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 ## Tests
 
 - `src/engine/tests/`: the engine on real files. `random.rs` compares random edits, snapshots, and restores with full copies. `kills.rs` ends a restore at each step, also in a real process, and recovers it both ways. `swaps.rs` swaps directories for symlinks. `aliases.rs` plays a file system that ignores case.
-- `src/tests/`: the extension over the protocol, against a small pi with a session.
+- `src/tests/`: the extension over the protocol, against a small pi with a session. `random.rs` plays random sessions, goes to every message after several restores, and compares the files with a model that has full copies.
 - `tests/`: the program itself, and the real pi in RPC mode.
 - The feature `portable-dir` runs the engine tests on the file access that Windows uses.
 

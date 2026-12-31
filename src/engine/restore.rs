@@ -1,4 +1,4 @@
-//! Restores, and what is left of one that a crash cut off.
+//! Restores.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -12,7 +12,7 @@ use super::id::ObjectId;
 use super::journal::Journal;
 use super::path::RelPath;
 use super::plan::{Change, Content, Counts, Left, Plan, Target};
-use super::sessions::{LastRestore, SessionKey};
+use super::sessions::{LastRestore, Newest, SessionKey};
 use super::store::{ObjectError, Store};
 use super::{Engine, LastScan, pool};
 
@@ -81,7 +81,7 @@ fn files(count: usize) -> String {
     }
 }
 
-fn refused(cause: impl fmt::Display) -> RestoreError {
+pub(super) fn refused(cause: impl fmt::Display) -> RestoreError {
     RestoreError::Refused(cause.to_string())
 }
 
@@ -131,83 +131,104 @@ impl Engine {
         }
         self.check_objects(&last, &plan)?;
         self.sync_objects(&last, &plan).map_err(refused)?;
-        let list = self.sessions.read(session).ok().flatten();
+        let known = self.sessions.read(session).ok().flatten();
+        let known = known.unwrap_or_default();
         let journal = Journal {
             token: undo.to_string()[..8].to_owned() + &now_millis().to_string(),
             undo,
             target: target.snapshot,
             plan,
-            previous: list.and_then(|list| list.last_restore),
+            session: Some(session.clone()),
+            previous: known.last_restore,
+            newest: known.newest.and_then(|newest| self.settle(newest, &undo)),
         };
-        // The way back is on the disk before the first change.
-        self.set_last_restore(session, &journal, Goal::Target)
-            .map_err(refused)?;
-        let result = self.journal.write(&journal).map_err(refused);
-        let result = result.and_then(|()| self.run_or_roll_back(&journal));
-        if let Err(err) = result {
+        let result = self.begin(session, &journal);
+        if let Err(err) = result.and_then(|()| self.run_or_roll_back(session, &journal)) {
             // The scan can have missed a change that keeps the stat data. Do not trust it again.
             last.tree = Arc::default();
             last.is_saved = false;
-            if !matches!(err, RestoreError::Unfinished { .. }) {
-                let _ = self.set_last_restore(session, &journal, Goal::Undo);
-            }
             return Err(err);
         }
-        let _ = self.journal.remove();
         Ok(report)
     }
 
-    /// Names what `/rewind` can undo when the restore of `journal` has come to `goal`.
-    fn set_last_restore(
-        &self,
-        session: &SessionKey,
-        journal: &Journal,
-        goal: Goal,
-    ) -> io::Result<()> {
-        self.sessions.update(session, |list| {
-            list.snapshots.extend([journal.undo, journal.target]);
-            let is_this = |last: &LastRestore| last.undo == journal.undo;
-            if goal == Goal::Target {
+    /// Puts the way back and the newest files on the disk before the first change. The journal
+    /// comes first: it can repair the list, and nothing could repair a list without it.
+    fn begin(&self, session: &SessionKey, journal: &Journal) -> Result<(), RestoreError> {
+        let written = self.step().and_then(|()| self.journal.write(journal));
+        written.map_err(refused)?;
+        let listed = self.step().and_then(|()| {
+            self.sessions.update(session, |list| {
+                let at = now_millis();
+                list.snapshots.extend([journal.undo, journal.target]);
                 list.last_restore = Some(LastRestore {
                     undo: journal.undo,
-                    at: now_millis(),
+                    target: Some(journal.target),
+                    at,
                 });
-            } else if list.last_restore.as_ref().is_some_and(is_this) {
-                list.last_restore.clone_from(&journal.previous);
-            }
+                let newest = journal.newest.clone();
+                list.newest = newest.or_else(|| Some(Newest::new(journal.undo, at)));
+            })
+        });
+        listed.map_err(|err| match self.drop_journal() {
+            Ok(()) => refused(err),
+            Err(rollback) => RestoreError::Unfinished {
+                cause: err.to_string(),
+                rollback: rollback.to_string(),
+            },
         })
     }
 
-    fn own_workspace(&self) -> Result<super::journal::WorkspaceLock, RestoreError> {
+    pub(super) fn own_workspace(&self) -> Result<super::journal::WorkspaceLock, RestoreError> {
         let lock = self.journal.own().map_err(refused)?;
         lock.ok_or_else(|| {
             refused("Another pi process is working with the files of this directory")
         })
     }
 
-    fn run_or_roll_back(&self, journal: &Journal) -> Result<(), RestoreError> {
-        let apply = self.apply(journal).map_err(refused)?;
-        let Err(failure) = apply.run(Goal::Target, Foreign::Stop) else {
+    fn run_or_roll_back(
+        &self,
+        session: &SessionKey,
+        journal: &Journal,
+    ) -> Result<(), RestoreError> {
+        let apply = self.apply(journal);
+        let run = |goal: Goal, foreign: Foreign| match &apply {
+            Ok(apply) => apply.run(goal, foreign).map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        let Err(cause) = run(Goal::Target, Foreign::Stop) else {
+            // The files are restored. A journal that stays only makes /rewind ask about it.
+            let _ = self.drop_journal();
             return Ok(());
         };
-        let cause = failure.to_string();
         let was_changing = self.journal.is_changing();
-        match apply.run(Goal::Undo, Foreign::Keep) {
-            Ok(kept) => {
-                let _ = self.journal.remove();
-                Err(match was_changing {
-                    true => RestoreError::RolledBack { cause, kept },
-                    false => RestoreError::Refused(cause),
-                })
-            }
-            Err(rollback) => Err(RestoreError::Unfinished {
-                cause,
-                rollback: rollback.to_string(),
-            }),
-        }
+        let kept = match apply {
+            Ok(_) => run(Goal::Undo, Foreign::Keep),
+            Err(_) => Ok(Vec::new()),
+        };
+        // The list first: without the journal nothing could correct it after a crash.
+        let is_back = kept.and_then(|kept| {
+            let taken_back = self.take_back(session, journal);
+            let result = taken_back.and_then(|()| self.drop_journal());
+            result.map(|()| kept).map_err(|err| err.to_string())
+        });
+        Err(match is_back {
+            Ok(kept) if was_changing => RestoreError::RolledBack { cause, kept },
+            Ok(_) => RestoreError::Refused(cause),
+            Err(rollback) => RestoreError::Unfinished { cause, rollback },
+        })
     }
 
-    fn apply<'a>(&'a self, journal: &'a Journal) -> io::Result<Apply<'a>> {
+    /// Called before each change of the store that a restore needs. Tests stop it here.
+    pub(super) fn step(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            return hook();
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply<'a>(&'a self, journal: &'a Journal) -> io::Result<Apply<'a>> {
         Ok(Apply {
             root: Dir::open(&self.workspace)?,
             store: &self.store,
@@ -216,47 +237,6 @@ impl Engine {
             #[cfg(test)]
             hook: self.hook.as_ref(),
         })
-    }
-
-    /// The journal of a restore that a dead process left behind.
-    pub fn unfinished(&self) -> io::Result<Option<Journal>> {
-        if self.journal.is_restoring() {
-            return Ok(None);
-        }
-        self.journal.read()
-    }
-
-    /// Finishes or undoes the restore of [`Engine::unfinished`]. Returns the paths that stay as
-    /// they are because they changed since.
-    pub fn recover(&self, session: &SessionKey, goal: Goal) -> Result<Vec<RelPath>, RestoreError> {
-        let _last = self.last();
-        let _workspace = self.own_workspace()?;
-        let _store = self.store.share();
-        let Some(journal) = self.journal.read().map_err(refused)? else {
-            return Err(refused("The restore is already finished or undone"));
-        };
-        let apply = self.apply(&journal).map_err(refused)?;
-        let kept = apply
-            .run(goal, Foreign::Keep)
-            .map_err(|failure| RestoreError::StillUnfinished(failure.to_string()))?;
-        let _ = self.set_last_restore(session, &journal, goal);
-        let _ = self.journal.remove();
-        Ok(kept)
-    }
-
-    /// Forgets the restore of [`Engine::unfinished`] and keeps the files as they are. This works
-    /// also for a journal that cannot be read.
-    pub fn abandon(&self, session: &SessionKey) -> Result<(), RestoreError> {
-        let _last = self.last();
-        let _workspace = self.own_workspace()?;
-        match self.journal.read() {
-            Ok(Some(journal)) => {
-                let _ = self.set_last_restore(session, &journal, Goal::Target);
-            }
-            Err(err) if err.kind() != io::ErrorKind::InvalidData => return Err(refused(err)),
-            Ok(None) | Err(_) => {}
-        }
-        self.journal.remove().map_err(refused)
     }
 
     /// Checks every object before the first change: the new content, and the old content that a

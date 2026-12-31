@@ -1,7 +1,9 @@
 //! The extension over the protocol, against a small pi that keeps a session.
 
 mod events;
+mod newest;
 mod old_sessions;
+mod random;
 mod rewind;
 mod serve;
 mod settings;

@@ -98,11 +98,16 @@ fn a_restore_that_stops_at_any_step_can_be_finished_or_undone() {
         for goal in [Goal::Target, Goal::Undo] {
             let mut scene = scene();
             stop_after(&mut scene.world, step);
-            try_restore(&scene).unwrap_err();
+            let _ = try_restore(&scene);
             scene.world = scene.world.reopen(&coverage());
             let World {
                 engine, session, ..
             } = &scene.world;
+            if step == 0 {
+                assert!(engine.unfinished().unwrap().is_none());
+                assert_eq!(scene.world.files(), scene.files);
+                continue;
+            }
             assert!(engine.unfinished().unwrap().is_some(), "step {step}");
             engine.preview(&Target::from(scene.target)).unwrap();
             let refused = try_restore(&scene).unwrap_err();
@@ -158,23 +163,24 @@ fn a_rollback_that_stops_at_any_step_can_be_finished_or_undone() {
                     false => Ok(()),
                 }
             }));
-            let failure = try_restore(&scene).unwrap_err();
+            let result = try_restore(&scene);
             scene.world.engine.hook = None;
-            let context = format!("failed at {failed}, killed after {after}: {failure}");
+            let context = format!("failed at {failed}, killed after {after}: {result:?}");
             let goal = if failed % 2 == 0 {
                 Goal::Undo
             } else {
                 Goal::Target
             };
-            if matches!(failure, RestoreError::Unfinished { .. }) {
+            if scene.world.engine.unfinished().unwrap().is_some() {
                 let World {
                     engine, session, ..
                 } = &scene.world;
                 assert_eq!(engine.recover(session, goal).unwrap(), [], "{context}");
                 assert_eq!(&scene.world.files(), expected(&scene, goal), "{context}");
             } else {
+                assert!(result.is_err(), "{context}");
                 assert_eq!(scene.world.files(), scene.files, "{context}");
-                assert!(scene.world.engine.unfinished().unwrap().is_none());
+                assert_eq!(scene.world.newest(), None, "{context}");
             }
         }
     }
@@ -221,7 +227,15 @@ fn a_killed_process_leaves_a_restore_that_can_be_finished_or_undone() {
         let World {
             engine, session, ..
         } = &scene.world;
+        let child = SessionKey::new(None, "child");
+        let newest = || Some(engine.newest(&child).unwrap()?.files);
+        if step == 0 {
+            assert!(engine.unfinished().unwrap().is_none());
+            assert_eq!((scene.world.files(), newest()), (scene.files, None));
+            continue;
+        }
         assert!(engine.unfinished().unwrap().is_some(), "step {step}");
+        let before = engine.unfinished().unwrap().unwrap().undo;
         let goal = if step % 2 == 0 {
             Goal::Undo
         } else {
@@ -231,6 +245,13 @@ fn a_killed_process_leaves_a_restore_that_can_be_finished_or_undone() {
         assert_eq!(
             &scene.world.files(),
             expected(&scene, goal),
+            "step {step}, {goal:?}"
+        );
+        // The user decided in another session than the one that died.
+        let is_restored = goal == Goal::Target;
+        assert_eq!(
+            newest(),
+            is_restored.then_some(before),
             "step {step}, {goal:?}"
         );
     }

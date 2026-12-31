@@ -189,3 +189,29 @@ fn cleanups_and_snapshots_take_turns() {
         }
     });
 }
+
+/// Nothing else names the newest files here: not the snapshots of the list, and no journal.
+#[test]
+fn the_newest_files_survive_every_cleanup() {
+    let world = world_with_session();
+    world.write("a", "one");
+    let old = world.snapshot();
+    world.write("a", "by hand");
+    world.write("dir/b", "by hand");
+    world.restore(old);
+    let newest = world.newest().unwrap();
+    let forget = |list: &mut super::super::sessions::SessionList| {
+        list.snapshots.clear();
+        list.last_restore = None;
+    };
+    let sessions = &world.engine.sessions;
+    sessions.update(&world.session, forget).unwrap();
+    for days in [2, 9, 100] {
+        assert!(clean_after(&world, days).is_some());
+    }
+    world.restore(newest);
+    assert_eq!(
+        (world.read("a"), world.read("dir/b")),
+        ("by hand".into(), "by hand".into())
+    );
+}
