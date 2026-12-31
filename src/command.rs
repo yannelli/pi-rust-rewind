@@ -22,7 +22,7 @@ const MARGIN: usize = 6;
 enum Pick {
     /// The files before the last restore.
     LastRestore(ObjectId),
-    /// The files before the first restore since the last run that changed files.
+    /// The files before the restore that led away from the newest state.
     Newest(ObjectId),
     Message {
         message: UserMessage,
@@ -124,7 +124,7 @@ impl Session {
         let mut picks = Vec::new();
         let mut options = Vec::new();
         let last = self.last_restore().await;
-        let newest = self.newest().await;
+        let newest = self.busy(async { Ok(self.newest().await) }).await?;
         if let Some(last) = &last {
             let age = text::age(last.at, now);
             options.push(format!("Undo the last file restore ({age})"));
@@ -135,17 +135,16 @@ impl Session {
         {
             let age = text::age(newest.at, now);
             options.push(format!(
-                "The newest files, from before the first restore ({age})"
+                "The newest files, from before you restored older ones ({age})"
             ));
             picks.push(Pick::Newest(newest.files));
         }
-        let newest = newest.map(|newest| newest.files);
         for message in branch.user_messages().rev() {
             let checkpoints = branch.checkpoints(&message.id);
             options.push(text::message_option(message, checkpoints, now, width));
             picks.push(Pick::Message {
                 message: message.clone(),
-                files: branch.files_or_newest(&message.id, newest),
+                files: branch.files_or_newest(&message.id, newest.as_ref()),
             });
         }
         if picks.is_empty() {

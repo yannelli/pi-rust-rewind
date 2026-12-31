@@ -19,6 +19,7 @@ use pi_ext_sdk::prelude::*;
 use pi_ext_sdk::test_util::TestHost;
 
 use crate::engine::journal::{JournalFiles, WorkspaceLock};
+use crate::engine::restore::now_millis;
 use crate::engine::workspace;
 use crate::history::ENTRY_TYPE;
 
@@ -165,7 +166,7 @@ impl Pi {
     pub fn say(&mut self, text: &str) -> String {
         let content = json!([{ "type": "text", "text": text }]);
         self.add(json!({ "type": "message", "message":
-            { "role": "user", "content": content, "timestamp": 1_798_688_813_568_u64 } }))
+            { "role": "user", "content": content, "timestamp": now_millis() } }))
     }
 
     pub fn answer(&mut self) -> String {

@@ -27,8 +27,16 @@ impl Random {
 struct Model {
     /// The files before each run that changed some, by its message, the oldest first.
     runs: Vec<(String, Files)>,
-    newest: Option<Files>,
+    newest: Option<Newest>,
     undo: Option<Files>,
+}
+
+struct Newest {
+    files: Files,
+    /// How many entries the session had at the first restore since the last run with changes.
+    entries: usize,
+    /// The last restore led back to them, so the workspace is newer.
+    is_back: bool,
 }
 
 impl Model {
@@ -49,7 +57,15 @@ impl Model {
         let after = branch.iter().skip_while(|id| *id != message);
         let on_branch = after.into_iter().find_map(|id| self.before_run(id));
         on_branch.cloned().or_else(|| {
-            let newest = self.newest.clone()?;
+            let newest = self.newest.as_ref()?;
+            let place = pi.entries.iter().position(|entry| entry["id"] == message);
+            if place.unwrap() >= newest.entries {
+                return None;
+            }
+            let now = match newest.is_back {
+                true => files(pi),
+                false => newest.files.clone(),
+            };
             // Runs below the message on other branches.
             let mut below = vec![message.to_owned()];
             for entry in &pi.entries {
@@ -59,12 +75,20 @@ impl Model {
                 }
             }
             let mut runs = self.runs.iter().filter(|(user, _)| below.contains(user));
-            Some(runs.next().map_or(newest, |(_, files)| files.clone()))
+            Some(runs.next().map_or(now, |(_, files)| files.clone()))
         })
     }
 
-    fn restored(&mut self, before: Files) {
-        self.newest.get_or_insert_with(|| before.clone());
+    fn restored(&mut self, pi: &Pi, before: Files) {
+        let newest = self.newest.get_or_insert_with(|| Newest {
+            files: before.clone(),
+            entries: pi.entries.len(),
+            is_back: false,
+        });
+        if newest.is_back {
+            newest.files.clone_from(&before);
+        }
+        newest.is_back = covered(files(pi)) == covered(newest.files.clone());
         self.undo = Some(before);
     }
 }
@@ -167,7 +191,7 @@ impl Play {
         if let Some(target) = target {
             self.assert_files(&target);
             assert_eq!(files(&self.pi).get("e.log"), before.get("e.log"));
-            self.model.restored(before);
+            self.model.restored(&self.pi, before);
         }
     }
 
@@ -203,8 +227,33 @@ impl Play {
         self.pi.rewind(answers).await;
         self.assert_files(&undo);
         if is_other {
-            self.model.restored(before);
+            self.model.restored(&self.pi, before);
         }
+    }
+
+    async fn chat(&mut self) {
+        let text = self.next_text();
+        self.pi.event("agent_start", json!({})).await;
+        self.pi.say(&text);
+        self.pi.answer();
+        self.pi.event("agent_end", json!({ "messages": [] })).await;
+    }
+
+    /// Goes back to the newest files, works on by hand, and leaves again.
+    async fn return_and_leave(&mut self) {
+        self.restore_somewhere().await;
+        self.restore_somewhere().await;
+        self.visit_all().await;
+        edit(&self.pi, &mut self.random);
+        if self.random.below(2) == 0 {
+            self.chat().await;
+        }
+        if self.random.below(3) == 0 {
+            self.restart().await;
+        }
+        self.restore_somewhere().await;
+        self.restore_somewhere().await;
+        self.visit_all().await;
     }
 
     /// Goes to every message of the branch, then back to the newest files.
@@ -223,7 +272,8 @@ impl Play {
             .count();
         let is_same = |a: &Files, b: &Files| covered(a.clone()) == covered(b.clone());
         let undo = self.model.undo.as_ref();
-        let newest = self.model.newest.clone().filter(|newest| {
+        let newest = self.model.newest.as_ref().filter(|newest| !newest.is_back);
+        let newest = newest.map(|newest| newest.files.clone()).filter(|newest| {
             self.differs(newest) && !undo.is_some_and(|undo| is_same(undo, newest))
         });
         assert_eq!(offered, usize::from(newest.is_some()), "{}", self.context);
@@ -233,7 +283,7 @@ impl Play {
                 .rewind([Answer::Pick("The newest files"), Answer::Yes])
                 .await;
             self.assert_files(&newest);
-            self.model.restored(before);
+            self.model.restored(&self.pi, before);
         }
     }
 }
@@ -250,21 +300,16 @@ async fn play(seed: u64, steps: usize) {
     };
     for step in 0..steps {
         play.context = format!("seed {seed}, step {step}");
-        match play.random.below(16) {
+        match play.random.below(18) {
             0..=4 => play.run(false).await,
             5 => play.run(true).await,
-            6 | 7 => {
-                let text = play.next_text();
-                play.pi.event("agent_start", json!({})).await;
-                play.pi.say(&text);
-                play.pi.answer();
-                play.pi.event("agent_end", json!({ "messages": [] })).await;
-            }
+            6 | 7 => play.chat().await,
             8 | 9 => edit(&play.pi, &mut play.random),
             10..=12 => play.restore_somewhere().await,
             13 => play.undo().await,
             14 => play.restart().await,
-            _ => play.visit_all().await,
+            15 | 16 => play.visit_all().await,
+            _ => play.return_and_leave().await,
         }
     }
     play.context = format!("seed {seed}, end");
@@ -272,6 +317,7 @@ async fn play(seed: u64, steps: usize) {
         play.restore_somewhere().await;
     }
     play.visit_all().await;
+    play.return_and_leave().await;
     play.pi.finish().await;
 }
 

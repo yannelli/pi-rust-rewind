@@ -71,12 +71,19 @@ The files at a user message are the `before` of the first checkpoint at or after
 
 After two restores in a row, the undo leads only to the state between them. The newest files keep the state before the first one in reach.
 
-- They are the workspace right before the first file restore since the last run that changed files: the undo snapshot of that restore, so they have the edits that the user made by hand.
-- Later restores and undos do not replace them. A restore that was refused or rolled back does not set them.
+- They are the workspace right before the restore that led away from the newest state: the undo snapshot of that restore, so they have the edits that the user made by hand. The first restore since the last run that changed files leads away from it.
+- Later restores and undos do not replace them, and edits by hand between those are not part of them.
+- A restore that brings the workspace back to them ends the way out. From then on the workspace is the newest state, with every edit by hand, and nothing offers to replace it. The next restore leads away again, and its undo snapshot becomes the newest files.
 - A run that changes files ends them, because its own checkpoint is newer. A run without changes does not.
-- A message without a checkpoint at or after it has them. A run below the message on another branch also came after it: when only such a run changed files, the message has the `before` of that run, not the newest files. Otherwise, going back to a turn and then to a question before it would bring newer files.
+- A restore that was refused or rolled back changes nothing about them.
+- A message without a checkpoint at or after it has them when the user sent it before the first restore since the last run that changed files. A message that was sent later can have seen older files, so it offers only the chat. This holds also after a way back, where the message did see the newest state: the option in the first dialog leads there.
+- A run below the message on another branch also came after it: when only such a run changed files, the message has the `before` of that run, not the newest files. Otherwise, going back to a turn and then to a question before it would bring newer files.
 - When the workspace differs from them and the undo of the last restore leads elsewhere, the first dialog has an option for them.
 - They belong to one session and are in its list, so they survive a restart and count as used for the cleanup.
+
+A restore led back when its target has everything that the newest files cover, and when no path stayed as it is. When rules left a path alone, a scan at the end tells whether its content is right. The list then gets the token of that restore (`back`), and `restores/<workspace>.last` always has the token of the last restore in the workspace. Only when both are equal, the workspace is the newest state. A fork or a second session in the same directory can restore in between, and then the older newest files stay.
+
+Both notes come after the change and before the journal goes. A note before the change could replace the newest files by half of them after a crash. While the journal exists no other restore starts, so a missing note cannot do harm.
 
 A run whose end nobody noted needs a decision: pi was killed, the snapshot was too slow, or checkpoints are off. Before its first tool that can change files, the list gets the id of the files at that moment (`openRun`), or of the target of the last restore when there is no snapshot. At the end of the run or the next start of the session, the files are compared with it. When they differ, the run ended the newest files. This costs nothing in a session without newest files.
 
@@ -86,8 +93,6 @@ How the other restores fit:
 - A move in the tree to a user message, and a fork before one, use the files of that message by the rule above.
 - An answer, a resume, and a clone name the end of a branch. They have the `after` of its last checkpoint as before, also when there are newest files: it is the moment after that turn, and the newest files stay in reach.
 - A fork and a clone take the newest files of their parent along before they restore anything, because the user goes on with the same workspace. A new session, `pi --fork`, and another session in the same directory have none of them.
-
-Two limits follow from the rule. A message that the user sent after a restore also has the newest files, although the workspace was older then. And edits by hand after going back to the newest files are not in them; only the undo of the next restore has those.
 
 ## `/rewind`
 
@@ -107,10 +112,10 @@ A restore compares the workspace with the target snapshot and plans three lists:
 2. Scan the workspace now. This is the undo snapshot. When it cannot complete, stop before any change. Restores do not use the turn budget.
 3. Plan against the target. Delete a path only when it is covered now, absent from the target, and not at or below a path that the target records as uncovered. Leave a path alone when it exists now but is uncovered, even when the target has content for it: no snapshot has its current content. Leave a directory that should become a file when it holds an uncovered path. The notice names what was left.
 4. Check that every object the plan needs exists and matches its id: the new content, and the old content for the way back. A damaged copy of something that is still in the workspace is made again. Otherwise stop before any change. Then sync these objects to the disk.
-5. Write a journal with the undo snapshot, the target, the plan, the session, and what its list says about restores. Then name the undo snapshot in the list as the last restore, and as the newest files when there are none. Remove the journal at the end. The journal comes first, because it can correct the list after a crash. A rollback corrects the list before it removes the journal, for the same reason.
+5. Write a journal with the undo snapshot, the target, the plan, the session, and what its list says about restores. Then name the undo snapshot in the list as the last restore, and as the newest files when the restore leads away from the newest state. At the end, note the token of the restore and a way back, and remove the journal. The journal comes first, because it can correct the list after a crash. A rollback corrects the list before it removes the journal, for the same reason.
 6. Look at every path of the plan and hash what is there. A path that does not have the content of the scan stops the restore, also when its stat data is the same: a scan can miss a change, and here that would overwrite the only copy. The path must be in the directory listing with exactly its name, because on a file system that ignores case, `readme` also opens `README`.
 7. Prepare: write every new file and symlink under a temporary name (`.pi-rewind-…`) in the closest directory that exists before and after the restore. A full disk or a directory without write permission stops the restore here, before any change.
-8. Mark that the changes begin, then change names only: deletes, removed directories, new directories, writes, and the permission bits of new directories. Deletes come first to make room for a directory in the place of a file, and for names that differ only in case.
+8. Mark that the changes begin. The mark stays until the journal goes. Then change names only: deletes, removed directories, new directories, writes, and the permission bits of new directories. Deletes come first to make room for a directory in the place of a file, and for names that differ only in case.
 9. Right before each change, check that the file is still the one from step 6. A replaced file is exchanged atomically with the prepared one and checked once more under the temporary name. A deleted file first moves to the temporary name and is checked there. When it changed at the last moment, it goes back. Without an atomic exchange (Windows, some file systems), the check comes right before the rename.
 10. Remove directories that the target does not have, once they are empty. The undo snapshot records them, so an undo creates them again. A directory with uncovered paths stays.
 11. When a step fails, roll back and report both outcomes. A rollback is steps 6 to 10 in the other direction. It keeps files that someone else changed and names them.
@@ -123,11 +128,13 @@ A journal without an owner of the workspace lock is from a dead process. A lock 
 
 The answer goes to the list of the session that restored and to that of the session in which the user answers, which is often a new one:
 
-- Finish: the restore happened. When a run ended the newest files after the crash, they become the workspace right before the finish. This is written before the first change, so a second crash does not lose it.
+- Finish: the restore happened. When it had not changed any file before the crash, it begins only now, so edits by hand since the crash belong to the newest files. When a run ended the newest files after the crash, they become the workspace right before the finish. This is written before the first change, so a second crash does not lose it.
 - Undo: the restore did not happen.
 - Keep: the restore happened when it changed any file, else not. Its temporary files go away.
 
-A temporary file that a crash left is removed when its content is known: before the mark of step 8, each one is a copy from the store, and after it, its hash must be that of the old or the new content. Any other one is a file of the user from the last moment before the crash. It gets the name of its path with `.kept-1`, and the notice names it.
+A finished restore led back only when no path was kept, and a kept one only when every path has its new content. Otherwise the newest files stay as they were.
+
+A temporary file that a crash left is removed when its content is known: before the changes of step 8, each one is a copy from the store, and after that, its hash must be that of the old or the new content. Any other one is a file of the user from the last moment before the crash. It gets the name of its path with `.kept-1`, and the notice names it.
 
 The undo snapshot stays available as the last restore of the session until the next restore. A rollback puts the earlier one back.
 
@@ -182,7 +189,7 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 | `lock` | Snapshots and restores share it, cleanup owns it |
 | `scans/<workspace>` | The scan cache |
 | `sessions/<key>.json` | The snapshots that a session uses, the paths of its session file and its workspace, its last restore, and its newest files |
-| `restores/<workspace>.*` | The journal, the mark of step 8, and the lock of a workspace |
+| `restores/<workspace>.*` | The journal, the mark of step 8, the token of the last restore, and the lock of a workspace |
 | `forks/<key>.json` | Notes for forked sessions |
 | `cleanup.json` | When the last cleanup ran, and since when no session was found for an old repository |
 

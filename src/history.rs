@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::engine::compare::Changes;
 use crate::engine::id::ObjectId;
+use crate::engine::sessions::Newest;
 use crate::legacy::{self, OldCheckpoint};
 
 pub const ENTRY_TYPE: &str = "rewind-turn";
@@ -217,11 +218,17 @@ impl<'a> Branch<'a> {
 
     /// Like [`Branch::files_at`] in a session with newest files: a message that has no run with
     /// changes after it has them. A run below the message on another branch also came after it.
-    pub fn files_or_newest(&self, user: &str, newest: Option<ObjectId>) -> Option<Source> {
+    /// A message that was sent after a restore can have seen older files, so it has none.
+    pub fn files_or_newest(&self, user: &str, newest: Option<&Newest>) -> Option<Source> {
         let files = self.files_at(user).cloned();
         files.or_else(|| {
-            let newest = Source::Snapshot(newest?);
-            Some(self.history.files_below(user).cloned().unwrap_or(newest))
+            let newest = newest?;
+            let sent = self.history.user_message(user)?.at?;
+            let is_before = sent <= newest.since;
+            is_before.then(|| match self.history.files_below(user) {
+                Some(files) => files.clone(),
+                None => Source::Snapshot(newest.files),
+            })
         })
     }
 

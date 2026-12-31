@@ -21,12 +21,18 @@ const LOCK_CHECKS: usize = 15;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Journal {
-    /// Names the temporary files of this restore.
+    /// Names this restore and its temporary files.
     pub token: String,
+    /// When it began, in Unix milliseconds.
+    pub at: u64,
     /// The files before the restore.
     pub undo: ObjectId,
     pub target: ObjectId,
     pub plan: Plan,
+    /// Whether paths that differ from the target stay as they are.
+    pub has_left: bool,
+    /// The token of the restore before this one in the workspace, by any session.
+    pub last: Option<String>,
     /// The session that restores.
     pub session: Option<SessionKey>,
     /// What `/rewind` offered to undo before this restore.
@@ -40,7 +46,11 @@ pub struct JournalFiles {
     journal: PathBuf,
     lock: PathBuf,
     mark: PathBuf,
+    last: PathBuf,
 }
+
+/// The mark while no names change: some already did.
+const PAUSED: &[u8] = b"paused";
 
 /// Snapshots of a workspace share this lock and a restore owns it, so no snapshot sees half of
 /// a restore, and a journal without an owner is from a dead process.
@@ -67,6 +77,7 @@ impl JournalFiles {
             journal: path("json"),
             lock: path("lock"),
             mark: path("changing"),
+            last: path("last"),
         })
     }
 
@@ -120,20 +131,47 @@ impl JournalFiles {
 
     pub fn remove(&self) -> io::Result<()> {
         files::remove_if_present(&self.journal)?;
-        self.set_changing(false)
+        files::remove_if_present(&self.mark)
     }
 
-    /// Before the mark is set, every temporary file of the restore is a copy from the store.
-    /// After that it can be a file of the user that a change moved out of the way.
+    /// While the mark is not set, every temporary file of the restore is a copy from the store.
+    /// Otherwise it can be a file of the user that a change moved out of the way.
     pub fn set_changing(&self, changing: bool) -> io::Result<()> {
-        if changing {
-            files::write_atomic(&self.mark, b"", Durability::Synced)
-        } else {
-            files::remove_if_present(&self.mark)
+        match changing {
+            true => files::write_atomic(&self.mark, b"changing", Durability::Synced),
+            false if self.has_changed() => {
+                files::write_atomic(&self.mark, PAUSED, Durability::Synced)
+            }
+            false => Ok(()),
         }
     }
 
     pub fn is_changing(&self) -> bool {
-        self.mark.exists()
+        self.has_changed() && !std::fs::read(&self.mark).is_ok_and(|mark| mark == PAUSED)
+    }
+
+    /// Whether the restore came as far as its first change of a name.
+    pub fn has_changed(&self) -> bool {
+        self.mark.try_exists().unwrap_or(true)
+    }
+
+    /// The token of the last restore in the workspace, by any session. While a journal exists,
+    /// this can still be the one before it.
+    pub fn last(&self) -> io::Result<Option<String>> {
+        match std::fs::read_to_string(&self.last) {
+            Ok(token) => Ok(Some(token)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn set_last(&self, token: Option<&str>) -> io::Result<()> {
+        if self.last().is_ok_and(|last| last.as_deref() == token) {
+            return Ok(());
+        }
+        match token {
+            Some(token) => files::write_atomic(&self.last, token.as_bytes(), Durability::Synced),
+            None => files::remove_if_present(&self.last),
+        }
     }
 }

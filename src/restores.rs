@@ -53,8 +53,7 @@ impl Session {
     ) -> Result<bool> {
         let (files, undo) = (newest.files, last.map(|last| last.undo));
         let differs = self.with_engine(move |engine| {
-            let changes = undo.map(|undo| engine.compare(&undo, &files));
-            let undo_leads_there = matches!(changes, Some(Ok(changes)) if changes.is_empty());
+            let undo_leads_there = undo.is_some_and(|undo| engine.leads_to(&undo, &files));
             let preview = || engine.preview(&Target::from(files));
             !undo_leads_there && preview().is_ok_and(|report| report.counts.total() > 0)
         });

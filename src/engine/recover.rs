@@ -8,10 +8,14 @@ use std::io;
 use super::apply::{Foreign, Goal, Progress};
 use super::id::ObjectId;
 use super::journal::Journal;
+use super::newest::after_restore;
 use super::path::RelPath;
 use super::restore::{RestoreError, now_millis, refused};
 use super::sessions::{LastRestore, Newest, SessionKey};
 use super::{Engine, LastScan};
+
+/// In the place of a token that nobody can read.
+const UNKNOWN: &str = "unknown";
 
 fn unfinished(cause: impl Display) -> RestoreError {
     RestoreError::StillUnfinished(cause.to_string())
@@ -42,21 +46,35 @@ impl Engine {
             return Err(refused("The restore is already finished or undone"));
         };
         let apply = self.apply(&journal).map_err(refused)?;
+        let now = self.scan(&mut last).map_err(unfinished)?;
+        let sessions = sessions_of(&journal, session);
+        // The files that a run left are here only until this changes them.
+        for session in &sessions {
+            self.run_ends(session, &now).map_err(unfinished)?;
+        }
         if goal == Goal::Target {
-            let now = self.scan(&mut last).map_err(unfinished)?;
             let progress = apply.progress().map_err(unfinished)?;
-            let before = match self.is_untouched(&journal, progress, &now) {
-                true => journal.undo,
-                false => now,
+            if !progress.has_begun {
+                // Then it begins only now, with the edits by hand since the crash.
+                self.take_back(session, &journal).map_err(unfinished)?;
+            }
+            let (before, at) = match self.is_untouched(&journal, progress, &now) {
+                true if progress.has_begun => (journal.undo, journal.at),
+                true => (journal.undo, now_millis()),
+                false => (now, now_millis()),
             };
-            self.note_restore(session, &journal, Some(&now), Some(before))
+            self.note_restore(&sessions, &journal, Some((before, at)))
                 .map_err(unfinished)?;
         }
         let kept = apply.run(goal, Foreign::Keep).map_err(unfinished)?;
-        if goal == Goal::Undo {
-            self.take_back(session, &journal).map_err(unfinished)?;
-        }
-        self.drop_journal().map_err(unfinished)?;
+        let noted = match goal {
+            Goal::Undo => self.take_back(session, &journal),
+            Goal::Target if kept.is_empty() => self.note_end(&mut last, &sessions, &journal),
+            Goal::Target => self.note_last(Some(&journal.token)),
+        };
+        noted
+            .and_then(|()| self.drop_journal())
+            .map_err(unfinished)?;
         Ok(kept)
     }
 
@@ -67,17 +85,16 @@ impl Engine {
         let mut last = self.last();
         let _workspace = self.own_workspace()?;
         let _store = self.store.share();
-        let mut kept = Vec::new();
-        match self.journal.read() {
-            Ok(Some(journal)) => {
-                self.keep_files(&mut last, session, &journal)
-                    .map_err(unfinished)?;
-                let apply = self.apply(&journal).map_err(unfinished)?;
-                kept = apply.clear_temps().map_err(unfinished)?;
+        let kept = match self.journal.read() {
+            Ok(Some(journal)) => self.keep_files(&mut last, session, &journal),
+            // Nobody knows what it changed, so it led back to nothing.
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                self.note_last(Some(UNKNOWN)).map(|()| Vec::new())
             }
-            Err(err) if err.kind() != io::ErrorKind::InvalidData => return Err(refused(err)),
-            Ok(None) | Err(_) => {}
-        }
+            Err(err) => return Err(refused(err)),
+            Ok(None) => Ok(Vec::new()),
+        };
+        let kept = kept.map_err(unfinished)?;
         self.drop_journal().map_err(unfinished)?;
         Ok(kept)
     }
@@ -87,19 +104,36 @@ impl Engine {
         last: &mut LastScan,
         session: &SessionKey,
         journal: &Journal,
-    ) -> io::Result<()> {
-        // An error counts as if files changed: then the way back stays.
-        let progress = self.apply(journal).ok();
-        let progress = progress.and_then(|apply| apply.progress().ok());
-        if progress.is_some_and(|progress| !progress.has_begun) {
-            return self.take_back(session, journal);
-        }
+    ) -> io::Result<Vec<RelPath>> {
+        let apply = self.apply(journal)?;
+        let clear_temps = || {
+            let kept = apply.clear_temps();
+            kept.map_err(|failure| io::Error::other(failure.to_string()))
+        };
         let now = self.scan(last).ok();
+        let sessions = sessions_of(journal, session);
+        if let Some(now) = &now {
+            for session in &sessions {
+                self.run_ends(session, now)?;
+            }
+        }
+        // An error counts as if files changed: then the way back stays.
+        let progress = apply.progress().ok();
+        if progress.is_some_and(|progress| !progress.has_begun) {
+            self.take_back(session, journal)?;
+            return clear_temps();
+        }
         let is_untouched = progress
             .zip(now)
             .is_some_and(|(progress, now)| self.is_untouched(journal, progress, &now));
-        let before = is_untouched.then_some(journal.undo);
-        self.note_restore(session, journal, now.as_ref(), before)
+        let before = is_untouched.then_some((journal.undo, journal.at));
+        self.note_restore(&sessions, journal, before)?;
+        let kept = clear_temps()?;
+        match progress.is_some_and(|progress| progress.is_complete) && kept.is_empty() {
+            true => self.note_end(last, &sessions, journal)?,
+            false => self.note_last(Some(&journal.token))?,
+        }
+        Ok(kept)
     }
 
     /// Whether only the restore changed files since it began. Otherwise a run or the user went
@@ -114,17 +148,17 @@ impl Engine {
         !progress.is_foreign && changes.is_ok_and(|changes| is_planned(&changes))
     }
 
-    /// Notes that the restore happened. `now` are the files at this moment. `before` become the
-    /// newest files of a session that has none.
+    /// Notes that the restore happens. `before` has the files that it leads away from, and since
+    /// when.
     fn note_restore(
         &self,
-        session: &SessionKey,
+        sessions: &[&SessionKey],
         journal: &Journal,
-        now: Option<&ObjectId>,
-        before: Option<ObjectId>,
+        before: Option<(ObjectId, u64)>,
     ) -> io::Result<()> {
-        let at = now_millis();
-        for key in sessions_of(journal, session) {
+        let (before, since) = before.unzip();
+        let since = since.unwrap_or(journal.at);
+        for key in sessions {
             self.step()?;
             self.sessions.update(key, |list| {
                 list.snapshots.extend([journal.undo, journal.target]);
@@ -132,13 +166,10 @@ impl Engine {
                 list.last_restore = Some(LastRestore {
                     undo: journal.undo,
                     target: Some(journal.target),
-                    at,
+                    at: now_millis(),
                 });
-                let known = list.newest.take().and_then(|newest| match now {
-                    Some(now) => self.settle(newest, now),
-                    None => Some(newest),
-                });
-                list.newest = known.or(before.map(|files| Newest::new(files, at)));
+                let known = list.newest.take();
+                list.newest = after_restore(known, before, journal.last.as_deref(), since);
             })?;
         }
         Ok(())
@@ -153,12 +184,15 @@ impl Engine {
             if last.is_some_and(|last| last.undo == journal.undo) {
                 list.last_restore.clone_from(&journal.previous);
             }
-            let newest = list.newest.as_ref();
-            let is_new = newest.is_some_and(|newest| newest.files == journal.undo);
-            if is_new && journal.newest.is_none() {
-                list.newest = None;
-            }
-        })
+            // Without them, a run ended the newest files since the crash.
+            list.newest = list.newest.take().and_then(|newest| {
+                Some(Newest {
+                    open_run: newest.open_run,
+                    ..journal.newest.clone()?
+                })
+            });
+        })?;
+        self.note_last(journal.last.as_deref())
     }
 
     pub(super) fn drop_journal(&self) -> io::Result<()> {

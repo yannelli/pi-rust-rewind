@@ -341,6 +341,7 @@ fn the_newest_files_stay_in_reach() {
         write_tool("a.txt", "two"),
         Turn::text("done"),
         Turn::text("only text"),
+        Turn::text("only text"),
     ];
     let Some(scene) = Scene::new(turns) else {
         return;
@@ -356,8 +357,13 @@ fn the_newest_files_stay_in_reach() {
     let mut pi = scene.start(&["--continue"]);
     pi.rewind(&["The newest files", "yes"]);
     assert_eq!(scene.read("a.txt").as_deref(), Some("by hand"));
+    // The workspace is the newest state again, so this edit is part of it.
+    std::fs::write(scene.root.path().join("work/a.txt"), "again by hand").unwrap();
+    pi.rewind(&["second (", "Files only (1 changed)"]);
     pi.rewind(&["first (", "Files only (1 deleted)"]);
+    pi.prompt("late");
+    pi.rewind(&["late (", "Chat only"]);
     pi.rewind(&["chat (", "Files only (1 created)"]);
-    assert_eq!(scene.read("a.txt").as_deref(), Some("by hand"));
+    assert_eq!(scene.read("a.txt").as_deref(), Some("again by hand"));
     pi.quit();
 }

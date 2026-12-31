@@ -2,7 +2,7 @@
 
 use super::*;
 
-const NEWEST: &str = "The newest files, from before the first restore";
+const NEWEST: &str = "The newest files, from before you restored older ones";
 const UNDO: &str = "Undo the last file restore";
 
 fn config(pi: &Pi, config: Value) {
@@ -336,5 +336,119 @@ async fn a_clone_and_a_resume_restore_the_end_of_the_branch() {
     assert_eq!(pi.a(), "4");
     pi.files_only("turn 5").await;
     assert_eq!(pi.a(), "by hand");
+    pi.finish().await;
+}
+
+/// The user asks something after going back. The files at that question were older ones.
+#[tokio::test]
+async fn a_message_after_a_restore_does_not_lead_to_them() {
+    let always = json!({ "rewind": { "restoreOnTree": "always" } });
+    let mut pi = six_turns(|pi| config(pi, always)).await;
+    pi.files_only("turn 3").await;
+    let question = pi.chat("a question").await;
+    pi.files_only("turn 1").await;
+    pi.rewind([Answer::Pick("a question"), Answer::Dismiss])
+        .await;
+    assert_eq!(pi.options(0), ["Chat only"]);
+    assert!(
+        pi.dialogs
+            .last()
+            .unwrap()
+            .0
+            .contains("No checkpoint since then")
+    );
+
+    // Also after the way back and out again, and in a new process.
+    pi.files_only("turn 5").await;
+    pi.chat("another question").await;
+    pi.files_only("turn 2").await;
+    let mut pi = pi.restart("one").await;
+    pi.start("startup").await;
+    for message in ["a question", "another question"] {
+        pi.rewind([Answer::Pick(message), Answer::Dismiss]).await;
+        assert_eq!(pi.options(0), ["Chat only"], "{message}");
+    }
+    pi.navigate(&question).await;
+    assert_eq!(pi.a(), "1", "a move in the tree follows the same rule");
+
+    // A run with changes starts over: now the question came before the first restore.
+    pi.turn("turn 6", |pi| pi.write("a", "6")).await;
+    let late = pi.chat("a late question").await;
+    pi.files_only("turn 1").await;
+    pi.files_only("turn 2").await;
+    pi.navigate(&late).await;
+    assert_eq!(pi.a(), "6");
+    pi.finish().await;
+}
+
+#[tokio::test]
+async fn a_fork_before_a_message_after_a_restore_leaves_the_files() {
+    let on = json!({ "checkpoint": { "restoreOnFork": true } });
+    let mut pi = six_turns(|pi| config(pi, on)).await;
+    pi.files_only("turn 3").await;
+    let question = pi.chat("a question").await;
+    pi.files_only("turn 1").await;
+    let mut pi = pi.fork(&question, "before").await;
+    assert_eq!(pi.a(), "0");
+    pi.rewind([Answer::Pick(NEWEST), Answer::Yes]).await;
+    assert_eq!(pi.a(), "4");
+    pi.finish().await;
+}
+
+/// Three ways back, then an edit by hand, then two restores that lead away.
+#[tokio::test]
+async fn edits_after_the_way_back_stay_in_reach() {
+    for way in ["option", "message", "undo"] {
+        let mut pi = six_turns(|_| {}).await;
+        pi.files_only("turn 1").await;
+        match way {
+            "option" => {
+                pi.files_only("turn 3").await;
+                pi.rewind([Answer::Pick(NEWEST), Answer::Yes]).await;
+            }
+            "message" => pi.files_only("turn 5").await,
+            _ => pi.rewind([Answer::Pick(UNDO), Answer::Yes]).await,
+        }
+        assert_eq!(pi.a(), "4", "{way}");
+        pi.write("a", "by hand");
+        pi.write("notes", "by hand");
+
+        // The workspace is the newest state now, so nothing offers to throw the edits away.
+        assert!(!pi.offers_newest().await, "{way}");
+        pi.rewind([Answer::Pick("turn 5"), Answer::Dismiss]).await;
+        assert_eq!(pi.options(0), ["Chat only"], "{way}");
+
+        let mut pi = pi.restart("one").await;
+        pi.start("startup").await;
+        pi.files_only("turn 3").await;
+        pi.files_only("turn 1").await;
+        assert_eq!(pi.read("notes"), None, "{way}");
+        pi.rewind([Answer::Pick(NEWEST), Answer::Yes]).await;
+        let files = (pi.a(), pi.read("notes"));
+        assert_eq!(
+            files,
+            ("by hand".to_owned(), Some("by hand".to_owned())),
+            "{way}"
+        );
+
+        // And once more.
+        pi.write("a", "more by hand");
+        pi.files_only("turn 2").await;
+        pi.files_only("turn 1").await;
+        pi.files_only("turn 5").await;
+        assert_eq!(pi.a(), "more by hand", "{way}");
+        pi.finish().await;
+    }
+}
+
+/// An edit between two restores that lead away is not one of the newest state.
+#[tokio::test]
+async fn edits_of_older_files_do_not_replace_them() {
+    let mut pi = six_turns(|_| {}).await;
+    pi.files_only("turn 3").await;
+    pi.write("a", "an edit of older files");
+    pi.files_only("turn 1").await;
+    pi.rewind([Answer::Pick(NEWEST), Answer::Yes]).await;
+    assert_eq!(pi.a(), "4");
     pi.finish().await;
 }

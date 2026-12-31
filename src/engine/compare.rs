@@ -35,6 +35,7 @@ impl Changes {
 pub fn compare(store: &Store, before: &ObjectId, after: &ObjectId) -> Result<Changes, ObjectError> {
     let mut comparison = Comparison {
         store,
+        is_strict: false,
         changes: Changes::default(),
     };
     comparison.dir(&RelPath::default(), Some(before), Some(after))?;
@@ -49,8 +50,22 @@ pub fn compare(store: &Store, before: &ObjectId, after: &ObjectId) -> Result<Cha
     Ok(comparison.changes)
 }
 
+/// Whether `target` has everything that `files` cover, and nothing else in its place. A path
+/// that only `target` leaves uncovered counts as a difference: a restore does not bring it back.
+pub fn leads_to(store: &Store, target: &ObjectId, files: &ObjectId) -> Result<bool, ObjectError> {
+    let mut comparison = Comparison {
+        store,
+        is_strict: true,
+        changes: Changes::default(),
+    };
+    comparison.dir(&RelPath::default(), Some(target), Some(files))?;
+    Ok(comparison.changes.is_empty())
+}
+
 struct Comparison<'a> {
     store: &'a Store,
+    /// An uncovered path of the first snapshot counts as if nothing was there.
+    is_strict: bool,
     changes: Changes,
 }
 
@@ -81,9 +96,10 @@ impl Comparison<'_> {
         new: Option<&Item>,
     ) -> Result<(), ObjectError> {
         let is_uncovered = |item: Option<&Item>| matches!(item, Some(Item::Uncovered(_)));
-        if is_uncovered(old) || is_uncovered(new) {
+        if is_uncovered(new) || (is_uncovered(old) && !self.is_strict) {
             return Ok(());
         }
+        let old = old.filter(|_| !is_uncovered(old));
         let dir = |item: Option<&Item>| match item {
             Some(Item::Dir { id, .. }) => Some(*id),
             _ => None,

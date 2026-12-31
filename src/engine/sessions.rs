@@ -47,13 +47,20 @@ pub struct LastRestore {
     pub at: u64,
 }
 
-/// The files right before the first restore since the last run that changed files.
+/// The files right before the restore that led away from the newest state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Newest {
     pub files: ObjectId,
     /// When that restore ran, in Unix milliseconds.
     pub at: u64,
+    /// When the first restore since the last run that changed files ran. A message that was sent
+    /// later can have seen older files.
+    pub since: u64,
+    /// The token of a restore that led back to them. While it is the last one in the workspace,
+    /// the workspace is the newest state, with every edit by hand since then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back: Option<String>,
     /// The files before a run whose end is not noted. When it changed files, these files are not
     /// the newest any more.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +72,8 @@ impl Newest {
         Newest {
             files,
             at,
+            since: at,
+            back: None,
             open_run: None,
         }
     }

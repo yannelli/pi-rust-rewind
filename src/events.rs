@@ -164,12 +164,12 @@ impl Session {
         let Some(target) = target.as_deref().or(leaf) else {
             return Ok(());
         };
-        let newest = self.newest().await.map(|newest| newest.files);
+        let newest = self.newest().await;
         let history = self.history().await?;
         let files = match history.user_message(target) {
             Some(_) => history
                 .branch_through(target)
-                .files_or_newest(target, newest),
+                .files_or_newest(target, newest.as_ref()),
             None => history.branch_to(target).files_at_end().cloned(),
         };
         match files {
@@ -195,10 +195,12 @@ impl Session {
         if !self.config.enabled || !is_on {
             return Ok(());
         }
-        let newest = self.newest().await.map(|newest| newest.files);
+        let newest = self.newest().await;
         let history = self.history().await?;
         let files = match position {
-            Position::Before => history.branch_through(entry).files_or_newest(entry, newest),
+            Position::Before => history
+                .branch_through(entry)
+                .files_or_newest(entry, newest.as_ref()),
             Position::At => history.branch_to(entry).files_at_end().cloned(),
         };
         self.navigation().fork = files.map(|files| Fork { position, files });

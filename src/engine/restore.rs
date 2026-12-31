@@ -10,9 +10,10 @@ use super::apply::{Apply, Foreign, Goal};
 use super::dir::Dir;
 use super::id::ObjectId;
 use super::journal::Journal;
+use super::newest::after_restore;
 use super::path::RelPath;
 use super::plan::{Change, Content, Counts, Left, Plan, Target};
-use super::sessions::{LastRestore, Newest, SessionKey};
+use super::sessions::{LastRestore, SessionKey};
 use super::store::{ObjectError, Store};
 use super::{Engine, LastScan, pool};
 
@@ -133,17 +134,22 @@ impl Engine {
         self.sync_objects(&last, &plan).map_err(refused)?;
         let known = self.sessions.read(session).ok().flatten();
         let known = known.unwrap_or_default();
+        let at = now_millis();
         let journal = Journal {
-            token: undo.to_string()[..8].to_owned() + &now_millis().to_string(),
+            token: undo.to_string()[..8].to_owned() + &at.to_string(),
+            at,
             undo,
             target: target.snapshot,
+            has_left: !plan.left.is_empty(),
             plan,
+            last: self.journal.last().map_err(refused)?,
             session: Some(session.clone()),
             previous: known.last_restore,
             newest: known.newest.and_then(|newest| self.settle(newest, &undo)),
         };
         let result = self.begin(session, &journal);
-        if let Err(err) = result.and_then(|()| self.run_or_roll_back(session, &journal)) {
+        let result = result.and_then(|()| self.run_or_roll_back(&mut last, session, &journal));
+        if let Err(err) = result {
             // The scan can have missed a change that keeps the stat data. Do not trust it again.
             last.tree = Arc::default();
             last.is_saved = false;
@@ -159,15 +165,14 @@ impl Engine {
         written.map_err(refused)?;
         let listed = self.step().and_then(|()| {
             self.sessions.update(session, |list| {
-                let at = now_millis();
                 list.snapshots.extend([journal.undo, journal.target]);
                 list.last_restore = Some(LastRestore {
                     undo: journal.undo,
                     target: Some(journal.target),
-                    at,
+                    at: journal.at,
                 });
-                let newest = journal.newest.clone();
-                list.newest = newest.or_else(|| Some(Newest::new(journal.undo, at)));
+                let (known, last) = (journal.newest.clone(), journal.last.as_deref());
+                list.newest = after_restore(known, Some(journal.undo), last, journal.at);
             })
         });
         listed.map_err(|err| match self.drop_journal() {
@@ -188,6 +193,7 @@ impl Engine {
 
     fn run_or_roll_back(
         &self,
+        last: &mut LastScan,
         session: &SessionKey,
         journal: &Journal,
     ) -> Result<(), RestoreError> {
@@ -198,7 +204,8 @@ impl Engine {
         };
         let Err(cause) = run(Goal::Target, Foreign::Stop) else {
             // The files are restored. A journal that stays only makes /rewind ask about it.
-            let _ = self.drop_journal();
+            let noted = self.note_end(last, &[session], journal);
+            let _ = noted.and_then(|()| self.drop_journal());
             return Ok(());
         };
         let was_changing = self.journal.is_changing();
