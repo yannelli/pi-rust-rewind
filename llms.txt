@@ -1,0 +1,23 @@
+# pi-rust-rewind
+
+> pi-rust-rewind is an extension for pi-rust, a terminal coding agent written in Rust. It saves a checkpoint of the working directory for each turn of the agent. The `/rewind` command restores the files, the conversation, or both to an earlier turn. It does not write to the project's own Git repository.
+
+- Install: `pi install marketplace:rewind`, or from source with `pi install git:github.com/yannelli/pi-rust-rewind` (needs Rust).
+- Requirements: pi-rust and `git`. The project does not have to be a Git repository. The extension does not run in the original pi.
+- Command `/rewind`: pick an earlier turn, then "Restore code and conversation", "Restore conversation", or "Restore code". Files go back to their state before the prompt of that turn. Restoring the conversation puts the prompt back in the editor.
+- `/tree`: moving to another point of the session can restore the files too (`rewind.restoreOnTree`: `ask`, `always`, or `never`; the default is `ask`).
+- Not in checkpoints: files that `.gitignore` ignores, dependencies and caches such as `node_modules`, and nested Git repositories. A restore leaves them unchanged.
+- Settings: `~/.pi/agent/ext/rewind.json`, and `.pi/ext/rewind.json` for one project.
+- Storage: local, in `~/.pi/agent/ext/rewind`.
+- License: GPL-3.0-or-later. It is a Rust port of `@ayulab/pi-rewind` by ayu and the oh-my-pi contributors.
+
+## Docs
+
+- [README](https://github.com/yannelli/pi-rust-rewind/blob/main/README.md): install, commands, how it works, settings, FAQ
+- [Notice](https://github.com/yannelli/pi-rust-rewind/blob/main/NOTICE): copyright holders
+
+## Related
+
+- [pi-rust](https://github.com/yannelli/pi-rust): the coding agent
+- [pi-rust-extensions](https://github.com/yannelli/pi-rust-extensions): the extension marketplace
+- [@ayulab/pi-rewind](https://www.npmjs.com/package/@ayulab/pi-rewind): the original extension for pi
