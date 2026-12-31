@@ -10,7 +10,6 @@ only events the extension listens to. Dialog replies are immediate.
 """
 
 import argparse
-import json
 import os
 from pathlib import Path
 import random
@@ -20,6 +19,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+if __package__:
+    from .bench_session import Session
+else:
+    from bench_session import Session
 
 CASES = [
     "tool wait, first session ever, tool at once",
@@ -54,130 +58,6 @@ def make_workspace(root, files):
     return work
 
 
-class Session:
-    """One pi session with its own process of the extension."""
-
-    def __init__(self, command, root, work, name):
-        self.work = work
-        self.entries = []
-        self.picks = []
-        self.options = []
-        self.next_id = 0
-        self.agent = os.path.join(root, "agent")
-        os.makedirs(self.agent, exist_ok=True)
-        file = os.path.join(root, f"{name}.jsonl")
-        open(file, "w").close()
-        env = {key: value for key, value in os.environ.items() if not key.startswith("PI_")}
-        env["HOME"] = env["USERPROFILE"] = os.path.join(root, "home")
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        encoding="utf-8", cwd=work, env=env)
-        self.ctx = {"cwd": work, "mode": "rpc", "hasUI": True, "isProjectTrusted": True,
-                    "sessionFile": file, "sessionId": name, "isIdle": True}
-        init = self.call("initialize", {
-            "protocolVersion": 1, "piVersion": "0.13.9", "cwd": work, "agentDir": self.agent,
-            "extensionPath": "native:bench/rewind", "platform": sys.platform, "mode": "rpc",
-            "hasUI": True, "flags": {}, "features": []})
-        self.events = set(init["events"])
-        self.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        self.event("session_start", {"reason": "startup"})
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, traceback):
-        if exc_type is None:
-            self.event("session_shutdown", {"reason": "quit"})
-            self.call("shutdown", {})
-        else:
-            self.process.kill()
-        self.process.communicate(timeout=30)
-        if exc_type is None and self.process.returncode:
-            raise RuntimeError("extension failed during shutdown")
-
-    def send(self, message):
-        self.process.stdin.write(json.dumps(message) + "\n")
-        self.process.stdin.flush()
-
-    def add(self, entry):
-        parent = self.entries[-1]["id"] if self.entries else None
-        self.entries.append({"id": f"e{len(self.entries)}", "parentId": parent, **entry})
-
-    def serve(self, method, params):
-        if method in ("session.getEntries", "session.getBranch"):
-            return self.entries
-        if method == "session.appendEntry":
-            self.add({"type": "custom", **params})
-        if method == "register.events":
-            self.events.update(params["events"])
-        if method in ("ctx.isIdle", "ui.confirm"):
-            return True
-        if method == "ui.select":
-            self.options = params["options"]
-            if self.picks:
-                prefix = self.picks.pop(0)
-                return next((option for option in self.options if option.startswith(prefix)), None)
-        return None
-
-    def call(self, method, params):
-        self.next_id += 1
-        me = self.next_id
-        self.send({"jsonrpc": "2.0", "id": me, "method": method, "params": params})
-        while True:
-            message = json.loads(self.process.stdout.readline())
-            if "method" in message:
-                result = self.serve(message["method"], message.get("params") or {})
-                if "id" in message:
-                    self.send({"jsonrpc": "2.0", "id": message["id"], "result": result})
-            elif message.get("id") == me:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result")
-
-    def event(self, name, event):
-        """Milliseconds that pi waits for the answer; 0 when the extension does not listen."""
-        if name not in self.events:
-            return 0.0
-        start = time.perf_counter()
-        self.call("event", {"name": name, "event": {"type": name, **event}, "ctx": self.ctx})
-        return (time.perf_counter() - start) * 1000
-
-    def prompt(self, text):
-        message = {"role": "user", "content": text, "timestamp": time.time_ns() // 1_000_000}
-        self.add({"type": "message", "message": message})
-
-    def turn(self, tool="bash", think=0.0, change=None):
-        """The waits before the tool runs and at the end of the run."""
-        prompt = change or "x"
-        before = self.event("input", {"text": prompt, "source": "rpc"})
-        before += self.event("before_agent_start", {"prompt": prompt})
-        before += self.event("agent_start", {})
-        self.prompt(prompt)
-        before += self.event("message_start", {"message": {"role": "assistant", "content": []}})
-        time.sleep(think)
-        call = {"toolName": tool, "toolCallId": "1", "input": {"command": "x"}}
-        before += self.event("tool_call", call)
-        if change:
-            with open(f"{self.work}/{change}", "a") as file:
-                file.write("changed\n")
-        after = self.event("agent_end", {"messages": []})
-        return before, after
-
-    def rewind(self, *picks):
-        self.picks = list(picks)
-        self.options = []
-        start = time.perf_counter()
-        self.call("command.run", {"name": "rewind", "args": "", "ctx": self.ctx})
-        elapsed = (time.perf_counter() - start) * 1000
-        if self.picks:
-            raise RuntimeError(f"missing /rewind dialog for {self.picks[0]}")
-        return elapsed
-
-    def check_saved(self, expected):
-        saved = sum(entry.get("customType") in ("rewind-turn", "pi-checkpoint") for entry in self.entries)
-        if saved < expected:
-            raise RuntimeError(f"only {saved} of {expected} checkpoints saved")
-
-
 def megabytes(path):
     # POSIX reports allocated blocks. On Windows report file lengths instead.
     def size(item):
@@ -204,7 +84,7 @@ def shared_store(command, root, waits):
     Path(small, "one").write_text("before")
     with Session(command, root, small, "small") as first:
         first.turn(change="one")
-        first.check_saved(1)
+    first.check_saved(1)
     with Session(command, root, small, "reopened") as second:
         waits[REOPEN] = [second.turn(change="one")[0]]
         second.check_saved(1)
@@ -232,13 +112,14 @@ def run(command, files, rewind=False):
         work = make_workspace(root, files)
         waits = {case: [] for case in CASES}
 
-        with Session(command, root, work, "first") as first:
+        # A late agent_end can still append its checkpoint during session_shutdown.
+        with Session(command, root, work, "immediate") as first:
             waits[CASES[0]].append(first.turn(change="src/m0/f0.txt")[0])
-            first.check_saved(1)
+        first.check_saved(1)
         shutil.rmtree(first.agent)
-        with Session(command, root, work, "first") as first:
+        with Session(command, root, work, "warmup") as first:
             waits[CASES[1]].append(first.turn(think=1.5, change="src/m0/f1.txt")[0])
-            first.check_saved(1)
+        first.check_saved(1)
 
         with Session(command, root, work, "second") as second:
             waits[CASES[2]].append(second.turn(change="src/m0/f2.txt")[0])
@@ -277,8 +158,10 @@ def main():
     programs = [options.baseline, options.program] if options.baseline else [options.program]
     waits = {program: {} for program in programs}
     stores = {program: [] for program in programs}
-    for _ in range(options.rounds):
+    for index in range(options.rounds):
         for program in programs:
+            if options.baseline:
+                print(f"Round {index + 1}/{options.rounds}: {program}", file=sys.stderr, flush=True)
             command = [os.path.abspath(program), *options.args]
             times, store, work = run(command, options.files, options.rewind)
             stores[program].append(store)
