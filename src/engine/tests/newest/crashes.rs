@@ -35,30 +35,44 @@ fn in_parallel<T: Copy + Sync>(cases: impl IntoIterator<Item = T>, check: impl F
     pool::map(&cases, |case| check(*case));
 }
 
-fn steps_of_a_restore() -> usize {
-    let (mut world, [one, ..]) = world();
+/// How many steps a restore to the oldest snapshot has.
+fn steps_of_a_restore(start: Scene) -> usize {
+    let (mut world, [one, ..], _) = scene(start);
     let count = stop_at(&mut world, usize::MAX, false);
     assert!(try_restore(&world, one));
     count.load(Ordering::SeqCst)
 }
 
+/// Every step of a restore in every scene.
+fn all_steps() -> Vec<(Scene, usize)> {
+    let steps = |start| (0..steps_of_a_restore(start)).map(move |step| (start, step));
+    SCENES.into_iter().flat_map(steps).collect()
+}
+
 #[test]
 fn a_restore_that_fails_does_not_set_them() {
-    in_parallel(0..steps_of_a_restore(), |step| {
-        for start in SCENES {
-            let (mut world, [one, two, _], fixed) = scene(start);
-            let known = world.newest();
-            stop_at(&mut world, step, false);
-            let is_done = try_restore(&world, one);
-            world.engine.hook = None;
-            let context = format!("step {step}, {start:?}");
-            // Some scenes need fewer steps.
-            if !is_done && world.engine.unfinished().unwrap().is_none() {
-                assert_eq!(world.newest(), known, "{context}");
-                assert_next_restores(&world, [one, two], fixed, &context);
-            }
+    in_parallel(all_steps(), |(start, step)| {
+        let (mut world, [one, two, _], fixed) = scene(start);
+        let known = world.newest();
+        stop_at(&mut world, step, false);
+        let is_done = try_restore(&world, one);
+        world.engine.hook = None;
+        let context = format!("step {step}, {start:?}");
+        assert!(!is_done || world.engine.unfinished().unwrap().is_some());
+        if world.engine.unfinished().unwrap().is_none() {
+            assert_eq!(world.newest(), known, "{context}");
+            assert_next_restores(&world, [one, two], fixed, &context);
         }
     });
+}
+
+fn journal_file(world: &World) -> Option<PathBuf> {
+    let files = fs::read_dir(world.engine.store.root().join("restores")).unwrap();
+    let mut files = files.map(|file| file.unwrap().path());
+    files.find(|file| {
+        file.extension()
+            .is_some_and(|extension| extension == "json")
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +95,11 @@ fn settle(world: &World, session: &SessionKey, choice: Choice) -> bool {
 /// and in another session. In the scene [`Scene::Back`] the restore replaces the newest files.
 #[test]
 fn a_crash_at_any_step_keeps_the_rule() {
-    let steps = steps_of_a_restore();
     // Without an atomic exchange there are fewer.
-    assert!(steps > 8, "{steps}");
-    in_parallel(0..steps, |step| {
+    assert!(steps_of_a_restore(Scene::Fresh) > 8);
+    in_parallel(all_steps(), |(start, step)| {
         for choice in [Choice::Finish, Choice::Undo, Choice::Keep] {
-            for (start, is_elsewhere) in SCENES.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            for is_elsewhere in [false, true] {
                 let context =
                     format!("step {step}, {choice:?}, {start:?}, elsewhere: {is_elsewhere}");
                 let (mut world, [one, two, _], fixed) = scene(start);
@@ -208,12 +221,7 @@ fn an_unreadable_journal_does_not_replace_them() {
     stop_at(&mut world, 1, true);
     try_restore(&world, one);
     world.engine.hook = None;
-    let restores = world.engine.store.root().join("restores");
-    let mut files = fs::read_dir(restores)
-        .unwrap()
-        .map(|file| file.unwrap().path());
-    let journal = files.find(|file| file.extension().is_some_and(|e| e == "json"));
-    fs::write(journal.unwrap(), "{").unwrap();
+    fs::write(journal_file(&world).unwrap(), "{").unwrap();
     assert!(settle(&world, &world.session, Choice::Keep));
     world.restore(two);
     assert_eq!(world.newest(), Some(known.files));
@@ -223,7 +231,7 @@ fn an_unreadable_journal_does_not_replace_them() {
 /// newest files, and finishing the restore is then the first restore after it.
 #[test]
 fn work_between_a_crash_and_its_recovery_counts() {
-    let steps = steps_of_a_restore();
+    let steps = steps_of_a_restore(Scene::Fresh);
     for choice in [Choice::Finish, Choice::Undo, Choice::Keep] {
         for is_run in [true, false] {
             let (mut world, [one, _, now]) = world();
@@ -252,7 +260,7 @@ fn work_between_a_crash_and_its_recovery_counts() {
 /// Two crashes: in the restore, and in finishing it after a run.
 #[test]
 fn a_crash_while_a_restore_is_finished_keeps_them() {
-    let steps = steps_of_a_restore();
+    let steps = steps_of_a_restore(Scene::Fresh);
     for step in 0..steps + 8 {
         let (mut world, [one, ..]) = world();
         stop_at(&mut world, steps - 4, true);
@@ -273,7 +281,7 @@ fn a_crash_while_a_restore_is_finished_keeps_them() {
 /// A restore fails at one step, and pi dies at any step of its rollback.
 #[test]
 fn a_crash_while_a_restore_rolls_back_keeps_the_rule() {
-    let steps = steps_of_a_restore();
+    let steps = steps_of_a_restore(Scene::Fresh);
     let cases = SCENES
         .into_iter()
         .flat_map(|start| [1, 2, steps / 2, steps - 4].map(|failed| (start, failed)));
@@ -310,5 +318,42 @@ fn a_crash_while_a_restore_rolls_back_keeps_the_rule() {
                 break;
             }
         }
+    });
+}
+
+/// The user edited a file that the way back had not reached. It stays, so the workspace does not
+/// have all of the newest files, and they stay too.
+#[test]
+fn a_way_back_that_keeps_an_edit_does_not_replace_them() {
+    let (mut world, [one, two, now], _) = scene(Scene::Away);
+    stop_at(&mut world, 1, true);
+    try_restore(&world, now);
+    let world = world.reopen(&coverage());
+    world.write("a", "after the crash");
+    let session = &world.session;
+    let kept = world.engine.recover(session, Goal::Target).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_next_restores(&world, [one, two], Some(now), "kept an edit");
+}
+
+/// A journal can be gone, for example after a restore of the store from a backup. The way back
+/// may be half done, so the newest files stay.
+#[test]
+fn a_way_back_without_its_journal_does_not_replace_them() {
+    let steps = {
+        let (mut world, [.., now], _) = scene(Scene::Away);
+        let count = stop_at(&mut world, usize::MAX, false);
+        assert!(try_restore(&world, now));
+        count.load(Ordering::SeqCst)
+    };
+    in_parallel(0..steps - 3, |step| {
+        let (mut world, [one, two, now], _) = scene(Scene::Away);
+        stop_at(&mut world, step, true);
+        try_restore(&world, now);
+        world.engine.hook = None;
+        if let Some(journal) = journal_file(&world) {
+            fs::remove_file(journal).unwrap();
+        }
+        assert_next_restores(&world, [one, two], Some(now), &format!("step {step}"));
     });
 }
