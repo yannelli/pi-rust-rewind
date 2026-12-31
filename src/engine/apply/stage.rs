@@ -46,7 +46,7 @@ impl Apply<'_> {
     /// Removes what an earlier run left under temporary names. A file that the store does not
     /// have is the user's: a crash hit between the last write to it and the look at it. It gets
     /// a name that people see. Returns the new paths of such files.
-    pub(super) fn clear_temps(&self) -> Result<Vec<RelPath>, Failure> {
+    pub fn clear_temps(&self) -> Result<Vec<RelPath>, Failure> {
         let is_changing = self.files.is_changing();
         let mut kept = Vec::new();
         for (index, change) in self.journal.plan.changes.iter().enumerate() {

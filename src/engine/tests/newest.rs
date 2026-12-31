@@ -219,6 +219,9 @@ fn a_crash_at_any_step_keeps_the_rule() {
                     assert!(settle(&world, session, choice), "{context}");
                 }
 
+                let temps = world.files().into_keys();
+                let mut temps = temps.filter(|path| path.to_string().contains(".pi-rewind-"));
+                assert_eq!(temps.next(), None, "{context}: a temporary file stays");
                 let is_restored = step > 0
                     && match choice {
                         Choice::Finish => true,

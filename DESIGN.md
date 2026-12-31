@@ -125,7 +125,7 @@ The answer goes to the list of the session that restored and to that of the sess
 
 - Finish: the restore happened. When a run ended the newest files after the crash, they become the workspace right before the finish. This is written before the first change, so a second crash does not lose it.
 - Undo: the restore did not happen.
-- Keep: the restore happened when it changed any file, else not.
+- Keep: the restore happened when it changed any file, else not. Its temporary files go away.
 
 A temporary file that a crash left is removed when its content is known: before the mark of step 8, each one is a copy from the store, and after it, its hash must be that of the old or the new content. Any other one is a file of the user from the last moment before the crash. It gets the name of its path with `.kept-1`, and the notice names it.
 

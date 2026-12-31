@@ -61,19 +61,25 @@ impl Engine {
     }
 
     /// Forgets the restore of [`Engine::unfinished`] and keeps the files as they are. This works
-    /// also for a journal that cannot be read.
-    pub fn abandon(&self, session: &SessionKey) -> Result<(), RestoreError> {
+    /// also for a journal that cannot be read. Returns the files that the crash caught between
+    /// two names, under their new names.
+    pub fn abandon(&self, session: &SessionKey) -> Result<Vec<RelPath>, RestoreError> {
         let mut last = self.last();
         let _workspace = self.own_workspace()?;
         let _store = self.store.share();
+        let mut kept = Vec::new();
         match self.journal.read() {
-            Ok(Some(journal)) => self
-                .keep_files(&mut last, session, &journal)
-                .map_err(unfinished)?,
+            Ok(Some(journal)) => {
+                self.keep_files(&mut last, session, &journal)
+                    .map_err(unfinished)?;
+                let apply = self.apply(&journal).map_err(unfinished)?;
+                kept = apply.clear_temps().map_err(unfinished)?;
+            }
             Err(err) if err.kind() != io::ErrorKind::InvalidData => return Err(refused(err)),
             Ok(None) | Err(_) => {}
         }
-        self.drop_journal().map_err(unfinished)
+        self.drop_journal().map_err(unfinished)?;
+        Ok(kept)
     }
 
     fn keep_files(

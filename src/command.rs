@@ -91,7 +91,10 @@ impl Session {
             Some(_) => {
                 let abandoned = self.with_engine(move |engine| engine.abandon(&key)).await?;
                 match abandoned {
-                    Ok(()) => self.host.notify_info("The files stay as they are.").await?,
+                    Ok(kept) => {
+                        let text = format!("The files stay as they are.{}", text::recovered(&kept));
+                        self.host.notify_info(text).await?;
+                    }
                     Err(err) => self.host.notify_error(err.to_string()).await?,
                 }
                 return Ok(true);
