@@ -131,6 +131,24 @@ async fn parallel_tool_calls_share_one_snapshot() {
     pi.finish().await;
 }
 
+// Only the waits behind the test lock should spend the budget. Tokio does not
+// auto-advance paused time while a blocking scan is running.
+async fn within_budget<F: Future>(work: F) -> F::Output {
+    tokio::time::pause();
+    let result = work.await;
+    tokio::time::resume();
+    result
+}
+
+async fn check_recovery(mut pi: Pi, text: &str) {
+    let user = within_budget(pi.turn(text, |pi| pi.write("a", "four"))).await;
+    let turns = pi.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["userEntryId"], json!(user));
+    assert_eq!(pi.notices.len(), 1, "{:?}", pi.notices);
+    pi.finish().await;
+}
+
 #[tokio::test]
 async fn the_budget_ends_a_wait_with_one_notice() {
     let mut pi = Pi::with(budget(0.2)).await;
@@ -153,10 +171,7 @@ async fn the_budget_ends_a_wait_with_one_notice() {
         pi.last_notice()
     );
     drop(lock);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    pi.turn("quick", |pi| pi.write("a", "four")).await;
-    assert_eq!(pi.turns().len(), 1);
-    pi.finish().await;
+    check_recovery(pi, "quick").await;
 }
 
 /// `after` takes longer than the budget, and is done before the next tool runs.
@@ -167,7 +182,7 @@ async fn a_late_end_of_a_turn_still_counts() {
     pi.start("startup").await;
     pi.event("agent_start", json!({})).await;
     let first = pi.say("first");
-    pi.tool("bash").await;
+    within_budget(pi.tool("bash")).await;
     pi.write("a", "two");
     let lock = pi.block_snapshots();
     pi.event("agent_end", json!({ "messages": [] })).await;
@@ -175,11 +190,15 @@ async fn a_late_end_of_a_turn_still_counts() {
     pi.event("agent_start", json!({})).await;
     let second = pi.say("second");
     let call = pi.send_event("tool_call", tool_event("bash")).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    pi.tool("read").await;
+    assert!(!pi.has_reply(call));
     drop(lock);
-    pi.wait(call).await;
-    pi.write("a", "three");
-    pi.event("agent_end", json!({ "messages": [] })).await;
+    within_budget(async {
+        pi.wait(call).await;
+        pi.write("a", "three");
+        pi.event("agent_end", json!({ "messages": [] })).await;
+    })
+    .await;
     let turns = pi.turns();
     let users: Vec<&Value> = turns.iter().map(|turn| &turn["userEntryId"]).collect();
     assert_eq!(users, [&json!(first), &json!(second)]);
@@ -196,29 +215,14 @@ async fn an_end_that_is_too_late_drops_the_turn() {
     pi.start("startup").await;
     pi.event("agent_start", json!({})).await;
     pi.say("first");
-    pi.tool("bash").await;
+    within_budget(pi.tool("bash")).await;
     pi.write("a", "two");
     let lock = pi.block_snapshots();
     pi.event("agent_end", json!({ "messages": [] })).await;
     pi.turn("second", |pi| pi.write("a", "three")).await;
+    assert_eq!(pi.turns(), Vec::<Value>::new());
     drop(lock);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    pi.turn("third", |pi| pi.write("a", "four")).await;
-    let turns = pi.turns();
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0]["userEntryId"], json!(pi.entries_of("third")));
-    assert_eq!(pi.notices.len(), 1);
-    pi.finish().await;
-}
-
-impl Pi {
-    fn entries_of(&self, text: &str) -> String {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry["message"]["content"][0]["text"] == text);
-        entry.unwrap()["id"].as_str().unwrap().to_owned()
-    }
+    check_recovery(pi, "third").await;
 }
 
 #[tokio::test]
