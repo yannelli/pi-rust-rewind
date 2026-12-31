@@ -137,7 +137,7 @@ A malformed file or value gives one warning and is skipped. In a project that pi
 
 ## Old checkpoints
 
-Releases up to v0.5.58 of this extension wrote session entries with the custom type `pi-checkpoint`: `{ "v": 2, "kind": "checkpoint", "userEntryId", "beforeCommit", "afterCommit", "prompt", "fileCount", "fileChanges": [{ "path", "added", "removed" }], … }`. The commits are in a bare git repository at `<agentDir>/ext/rewind/sessions/<key>/.git`. `<key>` is the stem of the session file, or `ephemeral-<session id>` without one, with every character other than ASCII letters, digits, `-`, `_`, and `.` replaced by `_`. A forked session can name commits that are only in the repository of its parent session, which the first line of its session file names (`parentSession`).
+Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`: `{ "v": 2, "kind": "checkpoint", "userEntryId", "beforeCommit", "afterCommit", "prompt", "fileCount", "fileChanges": [{ "path", "added", "removed" }], … }`. The commits are in a bare git repository at `<agentDir>/ext/rewind/sessions/<key>/.git`. `<key>` is the stem of the session file, or `ephemeral-<session id>` without one, with every character other than ASCII letters, digits, `-`, `_`, and `.` replaced by `_`. A forked session can name commits that are only in the repository of its parent session, which the first line of its session file names (`parentSession`).
 
 - These entries appear in `/rewind` like new ones.
 - When one is chosen, its tree is read with `git ls-tree` and `git cat-file --batch` into the store and restored like any snapshot.
@@ -156,13 +156,14 @@ Releases up to v0.5.58 of this extension wrote session entries with the custom t
 | `sessions/<key>.json` | The snapshots that a session uses, the paths of its session file and its workspace, and its last restore |
 | `restores/<workspace>.*` | The journal, the mark of step 8, and the lock of a workspace |
 | `forks/<key>.json` | Notes for forked sessions |
-| `cleanup.json` | When the last cleanup ran, and which old repositories have no session |
+| `cleanup.json` | When the last cleanup ran, and since when no session was found for an old repository |
 
 - The store is readable only for the user, because it holds copies of the user's files.
 - `<key>` of a list is the stem of the session file and a part of the hash of its path: session files in two directories can have the same name.
 - A snapshot is named in the list of its session under the same lock as its scan. A fork copies the list of its parent. A session without a list, such as a copied session file, gets one from its entries.
-- At most once a day, in the background, cleanup removes objects that no list and no journal names, lists whose session file has been missing for 7 days (from the first time it was seen missing), and old repositories under the same rule. It never removes an object that is younger than a day.
-- An old repository belongs to a session by the name only. Cleanup looks for session files in `<agentDir>/sessions`, in the configured session directories, and next to the session files of all lists. The repository of a parent stays while a fork of it exists.
+- At most once a day, in the background, cleanup removes objects that no list and no journal names, and lists whose session file has been missing for 7 days (from the first time it was seen missing). It never removes an object that is younger than a day.
+- An old repository belongs to a session by the name only and does not say where the session file is. Cleanup looks in `<agentDir>/sessions`, in the session directories of the environment and the user's settings, and at and next to the session files of all lists. pi can keep sessions elsewhere (`--session-dir`, another environment, a project's settings), so a session that is not found can still exist. An old repository therefore goes only when no session was found for it for 90 days and nothing in it was modified for 90 days. The repository of a parent stays while a fork of it is found.
+- A look for sessions that is not complete counts as if every old repository had a session, and the 90 days start again. This applies to a directory that is missing, unreadable, or too deep, a session file whose parent cannot be read, and a `settings.json` or list that cannot be read. Links are followed.
 - Cleanup gives up when it cannot get the lock at once, and ends early when a snapshot of the same process needs the store. A list or journal that it cannot read ends it, because it could name any object. A list that stays unreadable for 7 days is removed.
 - Locks are `std::fs::File` locks. On a file system without locks, snapshots go on and cleanup does not run.
 
@@ -175,7 +176,7 @@ Releases up to v0.5.58 of this extension wrote session entries with the custom t
 
 ## Cost
 
-Measured with `scripts/bench.py` on Linux (aarch64, 16 cores in use by other work), release build, 20,000 files and 106 MB in a git repository, medians of 5 rounds (old release, v0.5.58: 3 rounds).
+Measured with `scripts/bench.py` on Linux (aarch64, 16 cores in use by other work), release build, 20,000 files and 106 MB in a git repository, medians of 5 rounds (old release: 3 rounds).
 
 | Case | Old release | Target | Now |
 | --- | --- | --- | --- |

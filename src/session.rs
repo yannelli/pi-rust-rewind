@@ -172,12 +172,13 @@ impl Session {
         let dirs = config::session_dirs(&agent_dir, engine.workspace());
         tokio::task::spawn_blocking(move || {
             let cleanup = engine.cleanup(&stop);
-            let cleaned = cleanup.run().and_then(|cleaned| match cleaned {
-                Some(_) => legacy::clean_repositories(&cleanup, &agent_dir, &dirs).map(drop),
-                None => Ok(()),
-            });
-            if let Err(err) = cleaned {
-                pi_ext_sdk::info!("cleanup of the store failed: {err}");
+            match cleanup.run() {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(err) => pi_ext_sdk::info!("cleanup of the store failed: {err}"),
+            }
+            if let Err(err) = legacy::clean_repositories(&cleanup, &agent_dir, dirs) {
+                pi_ext_sdk::info!("all old repositories stay: {err}");
             }
         });
     }

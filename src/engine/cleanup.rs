@@ -19,7 +19,7 @@ use super::restore::now_millis;
 use super::sessions::{self, SessionList};
 use super::store::{ObjectError, Store, object_id};
 
-const DAY: u64 = 24 * 60 * 60 * 1000;
+pub const DAY: u64 = 24 * 60 * 60 * 1000;
 /// How long a session file can be missing before its checkpoints go. It can be on a drive that
 /// is not connected.
 const GRACE: u64 = 7 * DAY;
@@ -82,15 +82,15 @@ impl Cleanup<'_> {
         files::write_json(&self.state_file(), &state, Durability::Cached)
     }
 
-    /// The directories of the session files that the lists name.
-    pub fn session_dirs(&self) -> io::Result<BTreeSet<PathBuf>> {
-        let mut dirs = BTreeSet::new();
+    /// The session files that the lists name.
+    pub fn session_files(&self) -> io::Result<Vec<PathBuf>> {
+        let mut named = Vec::new();
         for file in json_files(&sessions::dir(self.store.root()))? {
-            let list = files::read_json::<SessionList>(&file).ok().flatten();
+            let list = files::read_json::<SessionList>(&file)?;
             let session = list.and_then(|list| list.session_file);
-            dirs.extend(session.and_then(|file| Some(Path::new(&file).parent()?.to_path_buf())));
+            named.extend(session.map(PathBuf::from));
         }
-        Ok(dirs)
+        Ok(named)
     }
 
     fn clean(&self) -> io::Result<Cleaned> {
@@ -251,17 +251,21 @@ fn json_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Milliseconds since the last write. A time in the future counts as now.
 fn age(path: &Path, now: u64) -> io::Result<u64> {
-    let modified = fs::metadata(path)?.modified()?;
-    let since = modified.duration_since(SystemTime::UNIX_EPOCH);
+    age_of(&fs::metadata(path)?, now)
+}
+
+pub fn age_of(meta: &fs::Metadata, now: u64) -> io::Result<u64> {
+    let since = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH);
     let modified = since.unwrap_or(Duration::ZERO).as_millis() as u64;
     Ok(now.saturating_sub(modified))
 }
 
 impl CleanupState {
-    /// Notes that the repository `key` has no session. Returns whether that is so for a week.
-    pub fn is_abandoned(&mut self, key: &str, now: u64) -> bool {
+    /// Notes that no session was found for the repository `key`. Returns for how many
+    /// milliseconds that is so.
+    pub fn missing_for(&mut self, key: &str, now: u64) -> u64 {
         let since = self.missing_repositories.entry(key.to_owned());
-        now.saturating_sub(*since.or_insert(now)) > GRACE
+        now.saturating_sub(*since.or_insert(now))
     }
 }
 

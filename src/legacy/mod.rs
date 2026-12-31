@@ -1,4 +1,4 @@
-//! Checkpoints of the releases up to 0.5.58: session entries that name commits in one bare git
+//! Checkpoints of the releases before 0.7.0: session entries that name commits in one bare git
 //! repository for each session. This module reads them and never writes to a repository.
 
 mod cleanup;
@@ -10,7 +10,7 @@ mod tests;
 pub use cleanup::clean_repositories;
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -158,13 +158,20 @@ fn key_of(session_file: &Path) -> String {
     file_stem(&session_file.to_string_lossy())
 }
 
-/// The session that `file` was forked from, by the first line of the file.
+/// The session that `file` was forked from; `None` also when the file cannot be read.
 fn parent_session(file: &Path) -> Option<PathBuf> {
-    let file = std::fs::File::open(file).ok()?;
+    read_parent(file).ok().flatten()
+}
+
+/// The session that `file` was forked from, by the first line of the file.
+fn read_parent(file: &Path) -> io::Result<Option<PathBuf>> {
+    let file = std::fs::File::open(file)?;
     let mut line = String::new();
-    BufReader::new(file.take(MAX_HEADER))
-        .read_line(&mut line)
-        .ok()?;
-    let header: serde_json::Value = serde_json::from_str(&line).ok()?;
-    header.get("parentSession")?.as_str().map(PathBuf::from)
+    BufReader::new(file.take(MAX_HEADER)).read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let header: serde_json::Value = serde_json::from_str(&line)?;
+    let parent = header.get("parentSession").and_then(|path| path.as_str());
+    Ok(parent.map(PathBuf::from))
 }

@@ -1,15 +1,14 @@
+mod cleanup;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use pi_ext_e2e::TempDir;
 
 use super::*;
-use crate::engine::cleanup::Cleanup;
 use crate::engine::plan::Left;
-use crate::engine::restore::now_millis;
 use crate::engine::rules::Coverage;
 use crate::engine::sessions::SessionKey;
 
@@ -224,34 +223,4 @@ fn what_is_missing_has_a_reason() {
     };
     let error = late.read(&old.engine, unknown).map(|t| t.snapshot);
     assert_eq!(error, Err(Unavailable::TimedOut));
-}
-
-#[test]
-fn a_repository_goes_a_week_after_its_session_and_its_forks() {
-    let old = Old::new();
-    old.write("a", "one");
-    let parent = old.session("parent", None);
-    let fork = old.session("fork", Some("parent"));
-    for key in ["parent", "fork", "unknown"] {
-        old.commit(key, "");
-    }
-    let clean = |days: u64| {
-        let cleanup = Cleanup {
-            store: &old.engine.store,
-            now: now_millis() + days * 24 * 60 * 60 * 1000,
-            stop: &AtomicBool::new(false),
-        };
-        let dirs = [old.agent().join("sessions")];
-        clean_repositories(&cleanup, &old.agent(), &dirs).unwrap()
-    };
-    let exists = |key: &str| repositories_dir(&old.agent()).join(key).exists();
-    assert_eq!((clean(0), clean(6)), (0, 0));
-    assert_eq!(clean(8), 1);
-    assert!(!exists("unknown") && exists("fork"));
-
-    fs::remove_file(&parent).unwrap();
-    assert_eq!((clean(9), clean(30)), (0, 0));
-    assert!(exists("parent"), "the fork still needs it");
-    fs::remove_file(&fork).unwrap();
-    assert_eq!((clean(31), clean(40)), (0, 2));
 }

@@ -89,7 +89,7 @@ Once a day, a cleanup removes what no session uses. The checkpoints of a session
 
 ## Checkpoints of older releases
 
-Releases up to v0.5.58 of pi-rust-extensions kept checkpoints in git repositories in `<agentDir>/ext/rewind/sessions`. They appear in `/rewind` like new ones as long as git is installed and the repository exists. The extension reads these repositories and does not write to them. The cleanup removes them 7 days after their session files.
+Releases before 0.7.0 kept checkpoints in git repositories in `<agentDir>/ext/rewind/sessions`. They appear in `/rewind` like new ones as long as git is installed and the repository exists. The extension reads these repositories and does not write to them. The cleanup removes a repository when it found no session for it for 90 days and nothing in it was modified for 90 days. When it cannot read a place where sessions can be, it removes none and the 90 days start again.
 
 An old checkpoint does not say which files it left out. A restore keeps the files that the ignore rules of that time or of today exclude, and deletes other new files. The option shows how many.
 

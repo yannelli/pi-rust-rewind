@@ -1,6 +1,7 @@
 //! Settings: the `ayu` object in pi's settings, `<agentDir>/ext/rewind.json`, and
 //! `<cwd>/.pi/ext/rewind.json`. A later layer wins for each key.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -274,21 +275,25 @@ fn read_object(file: &Path) -> Result<Option<Map<String, Value>>, String> {
     }
 }
 
-/// The directories besides `<agentDir>/sessions` where pi can keep session files.
-pub fn session_dirs(agent_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let from_env = std::env::var("PI_CODING_AGENT_SESSION_DIR").ok();
-    let settings = read_object(&agent_dir.join("settings.json")).ok().flatten();
+/// The directories where pi can keep session files, as far as this process can know. An error
+/// means that the settings can name one more.
+pub fn session_dirs(agent_dir: &Path, cwd: &Path) -> io::Result<Vec<PathBuf>> {
+    let settings = read_object(&agent_dir.join("settings.json")).map_err(io::Error::other)?;
     let from_settings = settings.and_then(|settings| {
         let dir = settings.get("sessionDir")?.as_str()?;
         Some(dir.to_owned())
     });
+    let from_env = match std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+        Err(err @ std::env::VarError::NotUnicode(_)) => return Err(io::Error::other(err)),
+        dir => dir.ok(),
+    };
     let dirs = [from_env, from_settings].into_iter().flatten();
     let dirs = dirs.filter(|dir| !dir.is_empty());
     let dirs = dirs.map(|dir| cwd.join(paths::expand_tilde(&dir)));
-    [agent_dir.join("sessions")]
+    Ok([agent_dir.join("sessions")]
         .into_iter()
         .chain(dirs)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]

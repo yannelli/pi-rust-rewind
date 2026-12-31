@@ -1,85 +1,132 @@
-//! Removes repositories whose session is gone, by the rule for the lists of the store: a week
-//! after nobody could find the session file.
+//! Removes repositories that no session needs any more. A repository does not say where its
+//! session file is, and pi can keep sessions in any directory, so a session that nobody finds
+//! can still exist. That is why this waits much longer than the cleanup of the store, looks at
+//! the repository too, and removes nothing after a look that was not complete.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{key_of, parent_session, repositories_dir};
-use crate::engine::cleanup::Cleanup;
+use super::{key_of, read_parent, repositories_dir};
+use crate::engine::cleanup::{Cleanup, DAY, age_of};
 
+/// How long a session must be missing, and its repository unchanged.
+const GRACE: u64 = 90 * DAY;
 /// pi keeps sessions in `<dir>/<directory of the project>/<file>`.
 const DEPTH: usize = 3;
 
-/// `session_dirs` are the places to look for session files besides those of the lists.
+/// `session_dirs` are the places to look for session files besides those of the lists. An error
+/// there, or in any of these places, counts as if every repository had a session.
 pub fn clean_repositories(
     cleanup: &Cleanup<'_>,
     agent_dir: &Path,
-    session_dirs: &[PathBuf],
+    session_dirs: io::Result<Vec<PathBuf>>,
 ) -> io::Result<usize> {
-    let repositories = repositories(&repositories_dir(agent_dir))?;
+    let dir = repositories_dir(agent_dir);
+    let repositories = repositories(&dir)?;
     if repositories.is_empty() {
         return Ok(0);
     }
-    let mut dirs: BTreeSet<PathBuf> = cleanup.session_dirs()?;
-    dirs.extend(session_dirs.iter().cloned());
-    let mut used = HashSet::new();
-    for dir in dirs {
-        add_sessions(&dir, DEPTH, &mut used)?;
-    }
-    let mut abandoned = Vec::new();
-    cleanup.update_state(|state| {
-        state
-            .missing_repositories
-            .retain(|key, _| repositories.contains(key) && !used.contains(key));
-        let unused = repositories.iter().filter(|key| !used.contains(*key));
-        abandoned = unused
-            .filter(|key| state.is_abandoned(key, cleanup.now))
-            .collect();
+    let used = session_dirs.and_then(|dirs| used_keys(cleanup, dirs));
+    let mut unused = Vec::new();
+    cleanup.update_state(|state| match &used {
+        Ok(used) => {
+            state
+                .missing_repositories
+                .retain(|key, _| repositories.contains(key) && !used.contains(key));
+            let missing = repositories.iter().filter(|key| !used.contains(*key));
+            unused = missing
+                .filter(|key| state.missing_for(key, cleanup.now) > GRACE)
+                .collect();
+        }
+        Err(_) => state.missing_repositories.clear(),
     })?;
-    for key in &abandoned {
-        let dir = repositories_dir(agent_dir).join(key);
-        fs::remove_dir_all(dir.join(".git"))?;
-        // Other files in the directory are not from this extension, so they stay.
-        let _ = fs::remove_dir(&dir);
+    used?;
+    let mut removed = 0;
+    for key in unused {
+        let repository = dir.join(key).join(".git");
+        if is_unchanged(&repository, cleanup.now).unwrap_or(false) {
+            fs::remove_dir_all(&repository)?;
+            // Other files in the directory are not from this extension, so they stay.
+            let _ = fs::remove_dir(dir.join(key));
+            removed += 1;
+        }
     }
-    Ok(abandoned.len())
+    Ok(removed)
 }
 
 fn repositories(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let entries = match fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        entries => entries?,
+    };
     let mut keys = BTreeSet::new();
-    for entry in read_dir(dir)? {
-        if entry.path().join(".git").is_dir() {
+    for entry in entries {
+        let entry = entry?;
+        let repository = entry.path().join(".git").symlink_metadata();
+        if repository.is_ok_and(|meta| meta.is_dir()) {
             keys.extend(entry.file_name().into_string());
         }
     }
     Ok(keys)
 }
 
-/// Adds the keys of the sessions in `dir` and of their parents, whose commits a fork can need.
-fn add_sessions(dir: &Path, depth: usize, used: &mut HashSet<String>) -> io::Result<()> {
-    for entry in read_dir(dir)? {
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            if depth > 1 {
-                add_sessions(&path, depth - 1, used)?;
+/// Whether nothing in the repository was modified for [`GRACE`].
+fn is_unchanged(path: &Path, now: u64) -> io::Result<bool> {
+    let meta = path.symlink_metadata()?;
+    if age_of(&meta, now)? <= GRACE {
+        return Ok(false);
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if !is_unchanged(&entry?.path(), now)? {
+                return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+
+/// The names of the repositories that a session can need.
+fn used_keys(cleanup: &Cleanup<'_>, dirs: Vec<PathBuf>) -> io::Result<HashSet<String>> {
+    let mut used = HashSet::new();
+    let mut dirs: BTreeSet<PathBuf> = dirs.into_iter().collect();
+    for file in cleanup.session_files()? {
+        if file.try_exists()? {
+            add_session(&file, &mut used)?;
+        }
+        dirs.extend(file.parent().map(Path::to_path_buf));
+    }
+    for dir in dirs {
+        add_sessions(&dir, DEPTH, &mut used)?;
+    }
+    Ok(used)
+}
+
+fn add_sessions(dir: &Path, depth: usize, used: &mut HashSet<String>) -> io::Result<()> {
+    if depth == 0 {
+        let text = format!("{} is too deep to look for sessions", dir.display());
+        return Err(io::Error::other(text));
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        // Follows links: a directory of sessions can be a link to another drive.
+        if fs::metadata(&path)?.is_dir() {
+            add_sessions(&path, depth - 1, used)?;
         } else if path
             .extension()
             .is_some_and(|extension| extension == "jsonl")
         {
-            used.extend(parent_session(&path).map(|parent| key_of(&parent)));
-            used.insert(key_of(&path));
+            add_session(&path, used)?;
         }
     }
     Ok(())
 }
 
-fn read_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    match fs::read_dir(dir) {
-        Ok(entries) => entries.collect(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err),
-    }
+/// A fork can need the commits of its parent.
+fn add_session(file: &Path, used: &mut HashSet<String>) -> io::Result<()> {
+    used.extend(read_parent(file)?.map(|parent| key_of(&parent)));
+    used.insert(key_of(file));
+    Ok(())
 }
