@@ -1,6 +1,23 @@
-# pi-rust-rewind
+<p align="center">
+  <img src="brand/cover.jpg" width="100%" alt="pi-rust-rewind: a cream chevron plate pulled left out of a stack of rust-colored plates, beside yannelli/pi-rust-rewind.">
+</p>
 
-Per-turn git checkpoints of the workspace for the [pi-rust](https://github.com/yannelli/pi-rust) coding agent, and `/rewind` to restore code, conversation, or both.
+<h1 align="center">pi-rust-rewind: checkpoints for your coding agent</h1>
+
+<p align="center">
+  <b>Undo your coding agent's changes.</b> Go back to any earlier turn and restore the files, the conversation, or both.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="LICENSE">GPL-3.0-or-later</a>
+</p>
+
+pi-rust-rewind is an extension for [pi-rust](https://github.com/yannelli/pi-rust), a terminal coding agent. It saves a checkpoint of the working directory for each turn of the agent. `/rewind` lists the earlier turns and restores the one you pick. Your own Git history, branches, and staged changes stay as they are.
 
 This is a Rust port of [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind/v/0.4.6) 0.4.6 by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. It has the same license, [GPL-3.0-or-later](LICENSE). For upstream pi, use the original.
 
@@ -74,6 +91,36 @@ When `ctx.isProjectTrusted` is false, the extension ignores `restoreOnResume`, `
 - Staging runs in batches with a time budget, and files that git cannot store in time are left out (`checkpoint.stageBudgetSeconds`, `checkpoint.gitTimeoutSeconds`).
 - Settings are also read from `ext/rewind.json` files, and restore settings of an untrusted project are ignored.
 - Checkpoints are in `<agentDir>/ext/rewind/sessions/`, and the storage lock works across processes in a different way.
+
+## FAQ
+
+### How do I undo changes that my coding agent made?
+
+Run `/rewind` in pi-rust, pick the turn, and choose **Restore code**. The files go back to how they were before that prompt. Changes from later turns, and edits you made yourself since then, go back too.
+
+### Can I edit an earlier prompt and keep my current code?
+
+Yes. Run `/rewind`, pick the turn, and choose **Restore conversation**. The files stay as they are, and the prompt returns to the editor.
+
+### Does /rewind change my Git history or staged changes?
+
+No. Checkpoints are in a separate repository outside your project. The extension does not write to the project's `.git`, so commits, branches, and the index stay the same.
+
+### Does my project have to be a Git repository?
+
+No. The extension needs `git` on your computer, but the project can be any directory.
+
+### Which files does a checkpoint skip?
+
+Files that `.gitignore` ignores, dependencies and caches such as `node_modules`, and Git repositories inside the project. A restore leaves them unchanged. `checkpoint.exclude`, `checkpoint.include`, and `checkpoint.maxFileMB` in the [settings](#settings) change what is covered.
+
+### Where are the checkpoints?
+
+On your computer, in `~/.pi/agent/ext/rewind`. Nothing is uploaded.
+
+### Does it work with the original pi?
+
+No. This extension is for pi-rust. For pi, use [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind).
 
 ## Development
 

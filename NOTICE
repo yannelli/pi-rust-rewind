@@ -16,3 +16,7 @@ version. It comes without any warranty. LICENSE has the full text.
 
 The source code of every release is at
 https://github.com/yannelli/pi-rust-rewind
+
+The fonts in brand/ are Instrument Sans and Geist Mono. Both are under the SIL
+Open Font License 1.1. brand/instrument-sans-OFL.txt and brand/geist-mono-OFL.txt
+have the text.
