@@ -1,0 +1,190 @@
+# rewind design
+
+`/rewind` takes the files, the chat, or both back to an earlier turn. This document is the design record of the implementation in `src/`. Change both together.
+
+## Goals
+
+1. A turn that changes no files costs nothing.
+2. The first snapshot of a workspace is paid once, not once per session.
+3. A restore never loses data: it touches only files it knows, it can be undone, and a crash halfway can be recovered.
+4. Existing users keep their settings, their command, and their old checkpoints.
+
+## Terms
+
+- **Workspace**: the session's cwd. All paths are relative to its canonical path.
+- **Store**: `<agentDir>/ext/rewind/store/`, shared by all sessions and workspaces.
+- **Object**: an immutable file in the store, named by the SHA-256 of its content.
+- **Snapshot**: the id of the root directory node of a workspace at one moment.
+- **Covered** path: a file, symlink, or directory that a snapshot records. Everything else is **uncovered**.
+
+## Snapshots
+
+- A directory node is an object that lists its entries in sorted order: name, kind (file, symlink, directory), permission bits, and the object id of the content, the link target, or the child node. Equal directories share one object, so comparing two snapshots skips equal subtrees. Empty directories have a node too.
+- The permission bits are recorded as a whole on Unix, not only the executable bit: a deleted file with mode 600 must not come back readable for others. The bits of a git tree are only "executable" or not, and Windows has none. Such a mode is equal to every mode with the same executable bit, and a file that replaces another one then keeps the other bits.
+- A node also lists the topmost uncovered paths directly below it, with a reason (excluded, nested repository, too large, unreadable, special file). Restores need them.
+- Names are bytes on Unix. A name that is not UTF-8 survives a round trip, also in the JSON files of the store, which write such bytes as `%XX`. On Windows, a name that is not valid Unicode is uncovered.
+- Scanning stats every covered candidate and hashes only files whose stat data differs from the cache of the last scan of this workspace: size, mtime in nanoseconds, and on Unix also ctime, inode, and mode. A cached entry is not trusted when its mtime or ctime is less than 2 seconds before the scan that recorded it, or after it, because a later write can leave the same stat data.
+- Copying hashes while it writes to a temporary file in the store, then renames it to its id. The scan stats again after the copy. When the file changed meanwhile, it copies it again, at most 3 times, then records it as unreadable. A file whose content has another size than its stat data counts as changed.
+- A path that goes away between the listing and the stat is recorded as unreadable, and a directory whose stat data changes during its listing is listed again. A snapshot that misses a file for this reason would let a restore delete it.
+- Scanning and hashing use up to 8 threads. No subprocess runs for a scan.
+- Objects are written once and never changed. Two pi processes may write the same object at the same time. An object with a wrong size, which a power failure can leave, is written again.
+- The scan cache is one file per workspace in `store/scans/`, with a checksum. `store/id` changes whenever objects are removed. When it differs from the one in the cache, and once at the start of each session, the scan checks which objects exist and copies the missing ones again.
+
+### What is covered
+
+- Regular files, symlinks, and directories below the workspace. A symlink is recorded by its target and never followed.
+- `.gitignore`, `.ignore`, `.git/info/exclude`, and the user's global git excludes apply, also outside a git repository. When the workspace is below the top of a repository, the ignore files between them apply too. git applies ignore rules only to untracked files. A snapshot does not read the git index, so ignored files that git tracks are uncovered.
+- Always uncovered: `.git`, the store, the agent directory when it is inside the workspace, the `.jsonl` files in the directory of the running session file, the temporary files of a restore, a directory below the workspace that has its own `.git` (file or directory), and a directory tagged with a valid `CACHEDIR.TAG`.
+- A short built-in list of dependency, build, and cache directories and editor or OS litter applies as well. It names only what tools create under names that projects do not use for sources, so `build`, `dist`, `out`, and `vendor` are not in it.
+- Precedence, the first match decides: the always uncovered paths, `checkpoint.include`, `checkpoint.exclude`, the ignore files from the closest directory to the top, `info/exclude`, the global excludes, the built-in list. A `!pattern` in an ignore file therefore brings back a path of the built-in list.
+- Below an excluded directory, only an include pattern with a `/` applies, and the scan looks only into the directories that the pattern names. An include such as `.env` would otherwise read all of `node_modules`.
+- A file above `checkpoint.maxFileMB` is uncovered. The default is 256.
+- No snapshots when the workspace is the home directory or a directory above it, a file system root, the agent directory, or in the directory of the sessions. The extension says so once per session.
+
+## When snapshots happen
+
+- `before`: right before the first tool call of a turn that may change files. The tool waits for it. Tools that cannot change files are pi's built-in `read`, `grep`, `find`, and `ls`. Every other tool counts as one that can. Tool calls that arrive while the snapshot runs wait for the same snapshot.
+- `after`: when the run ends (`agent_end`), and at `session_shutdown` for a run that was cut off. Only when `before` exists.
+- At the first run of a session, a background scan starts at `agent_start`. It fills the cache and the store while the model thinks. It is never used as a snapshot, because tools may already be writing. It ends early when a snapshot already waits.
+- The wait for `before` is limited by `checkpoint.stageBudgetSeconds` (default 10). After that, the tool runs, the turn has no checkpoint, and one notice per session says so. The scan continues in the background to fill the store, so a later turn can finish in time.
+- A turn whose `before` and `after` have the same covered files writes no session entry. The ids can still differ, for example by a new ignored file.
+- When the next tool that can change files comes before `after` is done, it waits for `after` first within the same budget, else that turn is dropped with one notice. A turn never records edits of a later turn.
+- A user message that pi delivers during a run (steering or a follow-up) starts a turn of its own. The next tool that can change files takes one snapshot, which is the `after` of the old turn and the `before` of the new one. Without this, the files at that message could not be restored. The `input` event tells that such a message waits, so other runs read the session only when files changed.
+- An error of the store does not stop a tool. The turn has no checkpoint, and one notice per session says why.
+
+The session entry has the custom type `rewind-turn`:
+
+```json
+{ "v": 1, "userEntryId": "…", "before": "<id>", "after": "<id>", "changed": 2, "created": 1, "deleted": 0, "files": ["src/a.rs", "src/b.rs"] }
+```
+
+`files` has at most 5 names. Readers ignore unknown fields and entries with another `v`. A run without any user message before it writes no entry.
+
+## The state of an earlier turn
+
+The files at a user message are the `before` of the first checkpoint at or after that message on the branch. Without one, no turn since then changed files, and there is nothing to restore.
+
+- A checkpoint belongs to its user message by `userEntryId`, wherever the entry is. A user who moves in the tree to the last answer of a turn leaves the entry of that turn beside the new branch.
+- Several entries can name the same user message, because a retry or a notification starts another run without a new message. For the files at the message, the first one counts: its `before` is the state when the user sent the message. For the end of a branch, the last one on the branch counts.
+
+## `/rewind`
+
+1. List the user messages of the current branch, newest first: the first line of the message shortened to fit, how long ago it was, and what its turn changed, for example `3 files: src/a.rs, src/b.rs, …`. Add an entry to undo the last restore when there is one.
+2. After a choice, compare the workspace with the target and offer what applies, with the effect in the text, for example `Files and chat (2 changed, 1 deleted)`, `Files only (…)`, `Chat only`. When the files already match, or are not available, offer only the chat and say why. An undo asks with the same counts, because the files can have changed since the restore.
+3. Restore the files first, then the chat with `ctx.navigateTree(userEntryId, { summarize: false })` through `pi.call`, and put the message text back in the editor.
+4. A restore carries out only the plan that the user saw. When the files changed while the dialog was open, it refuses.
+5. When the file restore fails, say what happened and change nothing else. The chat goes back only when the user confirms it.
+
+It works through the dialogs of RPC clients and in the TUI. Without a UI, or while the agent runs, it answers with a notice.
+
+## Restores
+
+A restore compares the workspace with the target snapshot and plans three lists: write, delete, and leave.
+
+1. Take the lock of the workspace. Snapshots share it, so no process records half of a restore. Refuse when an earlier restore did not finish.
+2. Scan the workspace now. This is the undo snapshot. When it cannot complete, stop before any change. Restores do not use the turn budget.
+3. Plan against the target. Delete a path only when it is covered now, absent from the target, and not at or below a path that the target records as uncovered. Leave a path alone when it exists now but is uncovered, even when the target has content for it: no snapshot has its current content. Leave a directory that should become a file when it holds an uncovered path. The notice names what was left.
+4. Check that every object the plan needs exists and matches its id: the new content, and the old content for the way back. A damaged copy of something that is still in the workspace is made again. Otherwise stop before any change. Then sync these objects to the disk.
+5. Name the undo snapshot as the last restore of the session, and write a journal with the undo snapshot, the target, and the plan to the store. Remove the journal at the end.
+6. Look at every path of the plan and hash what is there. A path that does not have the content of the scan stops the restore, also when its stat data is the same: a scan can miss a change, and here that would overwrite the only copy. The path must be in the directory listing with exactly its name, because on a file system that ignores case, `readme` also opens `README`.
+7. Prepare: write every new file and symlink under a temporary name (`.pi-rewind-…`) in the closest directory that exists before and after the restore. A full disk or a directory without write permission stops the restore here, before any change.
+8. Mark that the changes begin, then change names only: deletes, removed directories, new directories, writes, and the permission bits of new directories. Deletes come first to make room for a directory in the place of a file, and for names that differ only in case.
+9. Right before each change, check that the file is still the one from step 6. A replaced file is exchanged atomically with the prepared one and checked once more under the temporary name. A deleted file first moves to the temporary name and is checked there. When it changed at the last moment, it goes back. Without an atomic exchange (Windows, some file systems), the check comes right before the rename.
+10. Remove directories that the target does not have, once they are empty. The undo snapshot records them, so an undo creates them again. A directory with uncovered paths stays.
+11. When a step fails, roll back and report both outcomes. A rollback is steps 6 to 10 in the other direction. It keeps files that someone else changed and names them.
+
+Every step opens the directories from the workspace down with `openat` and `O_NOFOLLOW`, so no step follows a symlink out of the workspace, even when another program swaps a directory at that moment. When the target has a directory where a symlink is now, the restore replaces the link. This is why the crate uses `rustix`: std has no call relative to a directory handle. On Windows, each step checks the path for links and then acts, which leaves a gap of microseconds.
+
+### After a crash
+
+A journal without an owner of the workspace lock is from a dead process. A lock counts as owned only when it lasts for 0.3 seconds, because a program that is being started holds a copy of it for a moment. At `session_start` it gives a notice, and nothing changes on its own. `/rewind` then offers to finish the restore, to undo it, or to keep the files as they are. Finishing and undoing use the paths of the plan only. A path that has neither the old nor the new content was changed after the crash and stays as it is.
+
+A temporary file that a crash left is removed when its content is known: before the mark of step 8, each one is a copy from the store, and after it, its hash must be that of the old or the new content. Any other one is a file of the user from the last moment before the crash. It gets the name of its path with `.kept-1`, and the notice names it.
+
+The undo snapshot stays available as the last restore of the session until the next restore. A rollback puts the earlier one back.
+
+## Other session events
+
+| Event | Behavior |
+| --- | --- |
+| `session_start`, reason `resume` | With `checkpoint.restoreOnResume`, restore the files of the end of the branch |
+| `session_start` after a fork before a user message | With `checkpoint.restoreOnFork`, restore the files at that message |
+| `session_start` after a fork at an entry (clone) | With `checkpoint.restoreOnClone`, restore the files of the end of the new branch |
+| `session_before_tree`, `session_tree` without a summary | `rewind.restoreOnTree`: `ask` shows a confirmation when the files would change, `always` restores, `never` does nothing. A target that is a user message uses the files at that message. Another target uses the files of the end of its branch. |
+| `session_compact` | Not used. Old entries can be gone from the context but not from the session, so checkpoints keep working. |
+
+- The files of the end of a branch are the `after` of its last checkpoint.
+- A restore that `/rewind` starts does not make the `session_tree` handler ask again.
+- `session_before_fork` says where the fork is, and `session_shutdown` names the session file of the fork. The old process then leaves a note in `store/forks/`, and the new one reads and removes it.
+- `pi --continue` and `pi --fork` start with the reason `startup`, so they restore nothing.
+
+## Settings
+
+The keys are fixed, because users have them in their files. Later layers win per key: the `ayu` object in pi's settings (`settings.get`), `<agentDir>/ext/rewind.json`, and `<cwd>/.pi/ext/rewind.json` (in a git worktree without the file, the main checkout's copy). Each has the shape `{ "rewind": {…}, "checkpoint": {…} }`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `rewind.restoreOnTree` | `"ask"` | `"ask"`, `"always"`, or `"never"` |
+| `checkpoint.enabled` | `true` | `false` turns off snapshots and restores. `/rewind` then restores only the chat. |
+| `checkpoint.autoCheckpoint` | `true` | `false` takes no snapshots. Restores still work. |
+| `checkpoint.restoreOnResume`, `restoreOnFork`, `restoreOnClone` | `false` | See above |
+| `checkpoint.exclude`, `checkpoint.include` | `[]` | gitignore patterns |
+| `checkpoint.maxFileMB` | `256` | Larger files are uncovered |
+| `checkpoint.stageBudgetSeconds` | `10` | How long a tool waits for `before` |
+| `checkpoint.gitTimeoutSeconds` | `120` | Limit for git when it reads old checkpoints |
+
+A malformed file or value gives one warning and is skipped. In a project that pi does not trust, the three `restoreOn…` keys and `restoreOnTree: "always"` from the project file and from the project's part of pi's settings are ignored with a warning. The same keys from the user's own files still apply. pi's answer can mix both, so in such a project these keys come from the user's `settings.json` itself.
+
+## Old checkpoints
+
+Releases up to v0.5.58 of this extension wrote session entries with the custom type `pi-checkpoint`: `{ "v": 2, "kind": "checkpoint", "userEntryId", "beforeCommit", "afterCommit", "prompt", "fileCount", "fileChanges": [{ "path", "added", "removed" }], … }`. The commits are in a bare git repository at `<agentDir>/ext/rewind/sessions/<key>/.git`. `<key>` is the stem of the session file, or `ephemeral-<session id>` without one, with every character other than ASCII letters, digits, `-`, `_`, and `.` replaced by `_`. A forked session can name commits that are only in the repository of its parent session, which the first line of its session file names (`parentSession`).
+
+- These entries appear in `/rewind` like new ones.
+- When one is chosen, its tree is read with `git ls-tree` and `git cat-file --batch` into the store and restored like any snapshot.
+- Old commits do not record uncovered paths. For them, a restore never deletes a path that the current rules, the old repository's `info/exclude`, or the ignore files in the commit itself leave uncovered. The last ones matter when the user stopped ignoring a file since. It also keeps empty directories, which git does not record, and submodules. The option shows the number of deletes.
+- git runs with a time limit and without the variables that point it to another repository. Nothing writes to an old repository. Without git or without the repository, `/rewind` offers only the chat and says why.
+- All of this is in `src/legacy/`.
+
+## Storage
+
+| Path in the store | Content |
+| --- | --- |
+| `objects/ab/cdef…` | Objects |
+| `id` | Changes when objects are removed |
+| `lock` | Snapshots and restores share it, cleanup owns it |
+| `scans/<workspace>` | The scan cache |
+| `sessions/<key>.json` | The snapshots that a session uses, the paths of its session file and its workspace, and its last restore |
+| `restores/<workspace>.*` | The journal, the mark of step 8, and the lock of a workspace |
+| `forks/<key>.json` | Notes for forked sessions |
+| `cleanup.json` | When the last cleanup ran, and which old repositories have no session |
+
+- The store is readable only for the user, because it holds copies of the user's files.
+- `<key>` of a list is the stem of the session file and a part of the hash of its path: session files in two directories can have the same name.
+- A snapshot is named in the list of its session under the same lock as its scan. A fork copies the list of its parent. A session without a list, such as a copied session file, gets one from its entries.
+- At most once a day, in the background, cleanup removes objects that no list and no journal names, lists whose session file has been missing for 7 days (from the first time it was seen missing), and old repositories under the same rule. It never removes an object that is younger than a day.
+- An old repository belongs to a session by the name only. Cleanup looks for session files in `<agentDir>/sessions`, in the configured session directories, and next to the session files of all lists. The repository of a parent stays while a fork of it exists.
+- Cleanup gives up when it cannot get the lock at once, and ends early when a snapshot of the same process needs the store. A list or journal that it cannot read ends it, because it could name any object. A list that stays unreadable for 7 days is removed.
+- Locks are `std::fs::File` locks. On a file system without locks, snapshots go on and cleanup does not run.
+
+## Tests
+
+- `src/engine/tests/`: the engine on real files. `random.rs` compares random edits, snapshots, and restores with full copies. `kills.rs` ends a restore at each step, also in a real process, and recovers it both ways. `swaps.rs` swaps directories for symlinks. `aliases.rs` plays a file system that ignores case.
+- `src/tests/`: the extension over the protocol, against a small pi with a session.
+- `tests/`: the program itself, and the real pi in RPC mode.
+- The feature `portable-dir` runs the engine tests on the file access that Windows uses.
+
+## Cost
+
+Measured with `scripts/bench.py` on Linux (aarch64, 16 cores in use by other work), release build, 20,000 files and 106 MB in a git repository, medians of 5 rounds (old release, v0.5.58: 3 rounds).
+
+| Case | Old release | Target | Now |
+| --- | --- | --- | --- |
+| Tool wait, first session ever | 2,345 ms | under 600 ms | 130 ms |
+| The same after 1.5 s of background scan | 2,324 ms | near 0 | 40 ms |
+| Tool wait, first turn of a later session | 2,352 ms | under 60 ms | 34 ms |
+| Tool wait, later turns | 70 ms | under 40 ms | 10 ms |
+| End of a turn with changes | 91 ms | under 40 ms | 15 ms |
+| Turn without a tool that can change files | 134 ms | 0 ms | 0.2 ms |
+| Store after two sessions | 165 MB | under 115 MB | 112 MB |
+
+After the background scan, the wait is that of a later turn plus the files that changed less than 2 seconds before that scan. In the benchmark that is a part of all files, because it creates them just before.

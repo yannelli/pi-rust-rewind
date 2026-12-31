@@ -1,8 +1,8 @@
 # pi-rust-rewind
 
-Per-turn git checkpoints of the workspace for the [pi-rust](https://github.com/yannelli/pi-rust) coding agent, and `/rewind` to restore code, conversation, or both.
+`/rewind` for [pi-rust](https://github.com/yannelli/pi-rust). It takes the files, the chat, or both back to an earlier message.
 
-This is a Rust port of [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind/v/0.4.6) 0.4.6 by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. It has the same license, [GPL-3.0-or-later](LICENSE). For upstream pi, use the original.
+Before the first tool of a turn that can change files, the extension takes a snapshot of the working directory. When the run ends, it takes a second one. A turn that changes files gets an entry in the session. A turn that changes nothing costs nothing.
 
 ## Install
 
@@ -16,75 +16,97 @@ To build it from source, which needs [Rust](https://rustup.rs):
 pi install git:github.com/yannelli/pi-rust-rewind
 ```
 
-The extension needs `git`.
+## Use
 
-## How it works
+Run `/rewind`:
 
-- At the first assistant message of a turn, the extension snapshots the work tree (`beforeCommit`). At `agent_end` it snapshots again (`afterCommit`) and appends a `pi-checkpoint` session entry: `{ v: 2, kind: "checkpoint", turnId, userEntryId, beforeCommit, afterCommit, prompt, fileCount, fileChanges: [{ path, added, removed }], createdAt }`. `createdAt` is milliseconds since the epoch.
-- Snapshots go to a bare shadow repo, `<agentDir>/ext/rewind/sessions/<session file stem>/.git` (`ephemeral-<session id>` without a session file). Git runs with `--git-dir` set to the shadow repo and `--work-tree` set to the session cwd. `GIT_DIR`, `GIT_INDEX_FILE`, and related variables are removed from the environment. The user's `.git`, refs, and index stay unchanged.
-- An unchanged work tree reuses the previous commit. Every turn still gets an entry, so conversation restore works.
-- Staging runs in batches of up to 500 files or 16 MiB; a file of 16 MiB or more gets a batch of its own. Each batch updates the shadow index, so its work is kept when a turn stops waiting.
-- A turn waits up to `stageBudgetSeconds` for its pre-turn snapshot. When the work tree is large (for example a home directory as cwd), the first snapshot can take longer. The turn then runs without a checkpoint, the extension shows one notice per session, and staging continues after each turn until the snapshot is complete. A snapshot commits only a complete tree, so every checkpoint restores consistently. When a turn's post-turn snapshot is still unfinished as the next turn starts, the extension drops that turn's checkpoint with one warning, so the checkpoint never takes in later edits. Restores and fork copies stage the whole tree first and do not use the budget.
-- A file that git cannot store within `gitTimeoutSeconds` is left out of later snapshots of the session (listed in `<storage>/.git/info/pi-rewind-skip`), with one warning that names it.
-- The shadow repo honors the work tree's `.gitignore` files, the built-in excludes, and the `exclude` and `include` settings. Nested git repos and the storage dir are excluded. Files over `maxFileMB` are not snapshotted.
-- Snapshots, restores, work-tree comparisons, and fork copies share `<storage>/.pi-checkpoint-lock/`. The lock uses numbered files created exclusively and records the holder's PID and timestamp. It expires after 3 minutes without refresh; other processes wait up to 30 seconds before reporting the holder's PID.
-- A restore first takes a safety snapshot, then runs `git reset --hard <commit>` in the shadow repo. Files that are ignored or not snapshotted stay unchanged. When the reset fails, the extension restores the safety snapshot.
+1. Choose a message. Each line shows how long ago it was and what its turn changed.
+2. Choose what goes back: **Files and chat**, **Files only**, or **Chat only**. The options show how many files change.
 
-## Commands
+When the chat goes back, the text of the message returns to the editor.
 
-- `/rewind`: lists the checkpoints of the current branch as `[n] prompt · N files changed +A -R`, plus `(current)`. Then asks for a mode:
-  - `Restore code and conversation`
-  - `Restore conversation`
-  - `Restore code`
+`/rewind` also offers:
 
-  When no turn from the selected one onward changed files and the work tree already matches, only `Restore conversation` shows. Code restore writes the turn's `beforeCommit`. Conversation restore calls `ctx.navigateTree(userEntryId, { summarize: false })` through `pi.call` and puts the prompt back in the editor. A failed file restore does not stop the conversation restore. It shows the `pi-rewind-code-restore-warning` widget above the editor until the next input.
+- **Undo the last file restore**. It brings back the files as they were before the last restore of the session.
+- **Finish** or **undo** a restore that a crash cut off.
 
-## Events
+A restore stops before it changes anything when the store misses a file or the disk is full. When a later step fails, or another program changes a file in the meantime, it puts the files back.
 
-- `session_start`: loads config. `resume` restores the branch's latest `afterCommit` when `restoreOnResume` is true. `fork` copies the parent session's shadow repo (`git clone --bare --local`). A fork before a user message (`/fork`) restores that turn's `beforeCommit` when `restoreOnFork` is true. A fork at an entry (clone) restores the new branch's latest `afterCommit` when `restoreOnClone` is true.
-- `session_before_fork`: writes `fork-intent.json` in the parent storage for the next `session_start`.
-- `session_before_tree` and `session_tree`: `/tree` navigation without a summary syncs files per `restoreOnTree`. A user message target restores its `beforeCommit`; another target restores the latest `afterCommit` on the new branch.
-- `message_start`, `agent_end`, `session_shutdown`: capture checkpoints. `session_compact`: re-reads the latest `afterCommit` from the branch as the diff base. `input`: clears the warning widget.
+## What it covers
+
+Files and symlinks in the working directory of the session. These stay out of snapshots, and no restore changes or deletes them:
+
+- Files that `.gitignore`, `.ignore`, `.git/info/exclude`, or your global git excludes ignore. This also applies outside a git repository, and to ignored files that git tracks.
+- `.git`, and directories below the working directory with their own `.git`, such as submodules
+- Directories with a `CACHEDIR.TAG`, such as Rust's `target`
+- Dependencies and caches, such as `node_modules`, `.venv`, and `__pycache__`. The list is in [`exclude.rs`](src/engine/exclude.rs).
+- Files above 256 MB, unreadable files, pipes, sockets, and devices
+- pi's own files, when they are in the working directory
+
+There are no file checkpoints in your home directory, in a directory above it, in the root of a file system, and in pi's agent directory.
 
 ## Settings
 
-Same keys as upstream. Layers, later wins per key: pi settings `ayu` (`settings.get`), `<agentDir>/ext/rewind.json`, `<cwd>/.pi/ext/rewind.json`. The two files use the shape of the `ayu` tree: `{ "rewind": {...}, "checkpoint": {...} }`. A malformed file shows a warning and is skipped. In a git worktree without this file, the main checkout's copy applies.
+`<agentDir>/ext/rewind.json`, and `<cwd>/.pi/ext/rewind.json` for one project. The agent directory is `~/.pi/agent` or `$PI_CODING_AGENT_DIR`. The project file wins for each key. Changes apply to new sessions and after `/reload`.
 
-| Key | Default | Use |
+```json
+{
+  "rewind": { "restoreOnTree": "ask" },
+  "checkpoint": { "exclude": ["*.csv"], "include": [".env"] }
+}
+```
+
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `rewind.restoreOnTree` | `"ask"` | `"ask"`, `"never"`, or `"always"`: sync files on `/tree` navigation. |
-| `checkpoint.enabled` | `true` | `false` turns off checkpoints and restores. |
-| `checkpoint.autoCheckpoint` | `true` | `false` turns off per-turn checkpoints. |
-| `checkpoint.restoreOnResume` | `false` | Restore files when a session is resumed. |
-| `checkpoint.restoreOnFork` | `false` | Restore files on fork. |
-| `checkpoint.restoreOnClone` | `false` | Restore files on clone. |
-| `checkpoint.exclude` | `[]` | More exclude patterns (gitignore syntax), after the built-in list. |
-| `checkpoint.include` | `[]` | Patterns to keep even when excluded (written as `!pattern`). |
-| `checkpoint.maxFileMB` | none | Skip files larger than this. |
-| `checkpoint.stageBudgetSeconds` | `10` | How long a turn waits for its pre-turn snapshot. |
-| `checkpoint.gitTimeoutSeconds` | `120` | How long git may take to store one batch of files. |
+| `rewind.restoreOnTree` | `"ask"` | What happens to the files when you move in `/tree`: `"ask"`, `"always"` restores them, `"never"` leaves them |
+| `checkpoint.enabled` | `true` | `false`: `/rewind` restores only the chat |
+| `checkpoint.autoCheckpoint` | `true` | `false`: no new checkpoints. Old ones still work. |
+| `checkpoint.restoreOnResume` | `false` | Restore the files of the end of a session when you switch to it with `/resume` |
+| `checkpoint.restoreOnFork` | `false` | Restore the files at the message that you fork from |
+| `checkpoint.restoreOnClone` | `false` | Restore the files of the end of the copy when you clone a session |
+| `checkpoint.exclude` | `[]` | gitignore patterns of files to leave out |
+| `checkpoint.include` | `[]` | gitignore patterns of files to cover although they are excluded |
+| `checkpoint.maxFileMB` | `256` | Larger files stay out |
+| `checkpoint.stageBudgetSeconds` | `10` | How long a tool waits for the snapshot. After that, the turn has no checkpoint. |
+| `checkpoint.gitTimeoutSeconds` | `120` | Time limit for git when it reads old checkpoints |
 
-Values of `stageBudgetSeconds` and `gitTimeoutSeconds` that are not positive numbers, or too large for a duration, use the default.
+- An include pattern without a `/`, such as `.env`, does not look into excluded directories. Name the path for that: `dist/config.json`.
+- The `ayu` object in pi's `settings.json` has the same shape. The files above win over it.
+- In a project that you do not trust, `restoreOnTree: "always"` and the three `restoreOn…` switches of the project have no effect.
 
-When `ctx.isProjectTrusted` is false, the extension ignores `restoreOnResume`, `restoreOnFork`, `restoreOnClone`, and `restoreOnTree: "always"` from the merged pi settings and `<cwd>/.pi/ext/rewind.json`, and shows a warning. The same keys from `<agentDir>/settings.json` `ayu` and `<agentDir>/ext/rewind.json` still apply.
+## Storage
 
-## Differences from the original
+Snapshots are in `<agentDir>/ext/rewind/store`, for all sessions and projects. Equal files are stored once. Only your user can read the directory. It holds copies of your files, also of files that you delete later.
 
-- The `/checkpoint` storage manager overlay is not ported.
-- Staging runs in batches with a time budget, and files that git cannot store in time are left out (`checkpoint.stageBudgetSeconds`, `checkpoint.gitTimeoutSeconds`).
-- Settings are also read from `ext/rewind.json` files, and restore settings of an untrusted project are ignored.
-- Checkpoints are in `<agentDir>/ext/rewind/sessions/`, and the storage lock works across processes in a different way.
+Once a day, a cleanup removes what no session uses. The checkpoints of a session go away 7 days after its session file. To remove all checkpoints, quit pi and delete the directory.
+
+## Limits
+
+- A snapshot has everything that changed between two moments. When you or another program edits files during a run, the edits belong to the turn.
+- A restored file is a new file. It keeps its permission bits, but not hard links, extended attributes, ACLs, or its modification time.
+- On Windows, a restore cannot replace a file that another program has open. Symlinks need the Windows permission to create them. File changes that keep both the size and the modification time are not seen.
+- A change during a restore is noticed on Linux and macOS until the moment a file is replaced. On Windows and on file systems without an atomic exchange, a change in the last microseconds before that is lost.
+
+## Checkpoints of older releases
+
+Releases up to v0.5.58 of pi-rust-extensions kept checkpoints in git repositories in `<agentDir>/ext/rewind/sessions`. They appear in `/rewind` like new ones as long as git is installed and the repository exists. The extension reads these repositories and does not write to them. The cleanup removes them 7 days after their session files.
+
+An old checkpoint does not say which files it left out. A restore keeps the files that the ignore rules of that time or of today exclude, and deletes other new files. The option shows how many.
 
 ## Development
 
 ```sh
-cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo test
+PI_BIN=/path/to/pi PI_REQUIRE_E2E=1 cargo test --test e2e   # in the real pi
+cargo test --lib --features portable-dir                    # the Windows file access
+PI_REWIND_TEST_SEEDS=500 cargo test --release random        # more random restores
+python3 scripts/bench.py target/release/pi-rust-rewind      # needs a release build
 ```
 
-The tests cover config merging and project trust, shadow git on temporary repositories (the user's HEAD, index, status, and refs stay the same), budgeted staging, the storage lock, and the protocol with an in-memory host. The tests in `tests/e2e.rs` and `tests/warnings.rs` run with a real pi when `PI_BIN` is set.
+[DESIGN.md](DESIGN.md) describes the snapshots, the store, and the rules for restores.
 
-## License
+## License and credits
 
-[GPL-3.0-or-later](LICENSE). [NOTICE](NOTICE) has the copyright holders.
+[GPL-3.0-or-later](LICENSE).
+
+The `/rewind` command and its settings follow [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind) by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. Version 0.6.0 of this repository was a Rust port of it. Version 0.7.0 has a new engine that was written from [DESIGN.md](DESIGN.md). [NOTICE](NOTICE) has the copyright holders.

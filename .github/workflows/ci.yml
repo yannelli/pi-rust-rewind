@@ -37,3 +37,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked --no-fail-fast
+      # The file access that Windows uses, with the tests that need Unix.
+      - if: runner.os == 'Linux'
+        run: cargo test --locked --no-fail-fast --lib --features portable-dir
