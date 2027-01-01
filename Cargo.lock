@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rust-rewind"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ignore",
  "pi-ext-e2e",
