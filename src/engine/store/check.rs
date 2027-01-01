@@ -6,6 +6,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use super::catalog::Hit;
+use super::format::{Kind, unavailable};
+use super::read::{Input, chunks};
 use super::{ObjectId, Store};
 use crate::engine::pool;
 
@@ -17,8 +20,16 @@ impl Store {
         &self,
         objects: impl Iterator<Item = (ObjectId, Option<u64>)>,
     ) -> io::Result<HashSet<ObjectId>> {
+        self.packs.refresh()?;
         let mut shards = vec![Shard::new(); 256];
+        let mut input = Input::default();
         for (id, size) in objects {
+            if self
+                .member(&mut input, &id, true)?
+                .is_some_and(|hit| size.is_none_or(|n| n == hit.entry.size))
+            {
+                continue;
+            }
             let shard = &mut shards[id.as_bytes()[0] as usize];
             let known = shard.entry(id).or_default();
             if size.is_some() {
@@ -31,6 +42,54 @@ impl Store {
             missing.extend(result?);
         }
         Ok(missing)
+    }
+
+    /// Follow a single level of chunk references. Only a pack whose metadata
+    /// changed requires reading the individual block payloads here.
+    pub(super) fn member(
+        &self,
+        input: &mut Input,
+        id: &ObjectId,
+        recipes: bool,
+    ) -> io::Result<Option<Hit>> {
+        let mut before = None;
+        while let Some(hit) = self.packs.find(id, before.as_deref())? {
+            before = Some(hit.path.clone());
+            if hit.entry.damaged || (!recipes && hit.entry.kind == Kind::Recipe) {
+                continue;
+            }
+            if hit.entry.kind != Kind::Recipe && hit.entry.checked {
+                return Ok(Some(hit));
+            }
+            let data = match input.read(&hit) {
+                Ok(data) => data,
+                Err(err) if unavailable(&err) => {
+                    self.packs.checked(&hit, false);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if !hit.entry.checked {
+                self.packs.checked(&hit, true);
+            }
+            if hit.entry.kind != Kind::Recipe {
+                return Ok(Some(hit));
+            }
+            let mut remaining = hit.entry.size;
+            for chunk in chunks(&data) {
+                let Some(part) = self.member(input, &chunk, false)? else {
+                    return Ok(None);
+                };
+                let Some(left) = remaining.checked_sub(part.entry.size) else {
+                    return Ok(None);
+                };
+                remaining = left;
+            }
+            if remaining == 0 {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
     }
 
     fn missing_in(&self, shard: &Shard) -> io::Result<Vec<ObjectId>> {
@@ -90,6 +149,11 @@ impl Store {
     #[cfg(test)]
     pub fn ids(&self) -> io::Result<HashSet<ObjectId>> {
         let mut ids = HashSet::new();
+        self.packs.refresh()?;
+        for path in self.packs.paths() {
+            let entries = super::format::Index::read(&mut fs::File::open(path)?)?;
+            ids.extend(entries.into_iter().map(|entry| entry.id));
+        }
         for shard in fs::read_dir(self.objects_dir())? {
             let shard = shard?;
             if !shard.file_type()?.is_dir() {

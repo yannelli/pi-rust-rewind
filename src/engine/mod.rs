@@ -2,6 +2,7 @@
 //! so call it from a blocking thread.
 
 pub mod apply;
+mod block;
 pub mod cleanup;
 mod codec;
 pub mod compare;
@@ -45,6 +46,8 @@ use sessions::{SessionKey, Sessions};
 use stat::Time;
 use store::{ObjectError, Store};
 use tree::Tree;
+#[cfg(test)]
+pub(crate) use tree::Tree as SavedTree;
 
 /// The files of one workspace and their history in the store.
 pub struct Engine {
@@ -70,6 +73,7 @@ type Hook = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
 struct LastScan {
     tree: Arc<Tree>,
     generation: String,
+    pack_revision: u64,
     is_saved: bool,
 }
 
@@ -177,11 +181,12 @@ impl Engine {
     /// Loads the scan of an earlier session, and forgets objects that cleanup removed.
     fn refresh(&self, last: &mut LastScan) -> io::Result<()> {
         let generation = self.store.generation()?;
-        if last.generation == generation {
+        let revision = self.store.refresh_packs()?;
+        if last.generation == generation && last.pack_revision == revision {
             return Ok(());
         }
         let loaded = match last.generation.is_empty() {
-            true => Tree::load(&self.scan_file, &self.workspace),
+            true => Tree::load_from(&self.scan_file, &self.workspace, &self.store),
             false => None,
         };
         last.is_saved = loaded
@@ -201,6 +206,7 @@ impl Engine {
         }
         last.tree = tree;
         last.generation = generation;
+        last.pack_revision = revision;
         Ok(())
     }
 }

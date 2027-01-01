@@ -1,19 +1,21 @@
 //! The result of a scan in memory: what the workspace has now, with the stat data to notice
 //! changes. The next scan uses it as its cache, also in a later session.
 
+mod cache;
+#[cfg(test)]
+mod cache_tests;
+mod legacy;
+#[cfg(test)]
+mod measure;
+mod packed;
+
 use std::collections::{HashMap, HashSet};
-use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
-use super::codec::{Reader, Writer};
-use super::files::{self, Durability};
 use super::id::ObjectId;
 use super::node::{self, Item};
 use super::path::{Name, RelPath};
-use super::stat::{Stat, Time};
-
-const MAGIC: &[u8] = b"pi-rewind scan 1\n";
+use super::stat::Stat;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -55,51 +57,6 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Writes the tree for the next session. `generation` tells it whether objects were removed
-    /// since. The checksum matters: a damaged file could name a wrong object for a file.
-    pub fn save(&self, path: &Path, workspace: &Path, generation: &str) -> io::Result<()> {
-        let mut out = Writer(MAGIC.to_vec());
-        out.raw(&[0; 32]);
-        let body = out.0.len();
-        out.bytes(workspace.as_os_str().as_encoded_bytes());
-        out.bytes(generation.as_bytes());
-        for (path, dir) in &self.dirs {
-            out.bytes(path.as_bytes());
-            out.raw(dir.node.as_bytes());
-            out.u32(dir.records.len() as u32);
-            dir.records
-                .iter()
-                .for_each(|record| record.encode(&mut out));
-        }
-        let checksum = ObjectId::of(&out.0[body..]);
-        out.0[MAGIC.len()..body].copy_from_slice(checksum.as_bytes());
-        files::write_atomic(path, &out.0, Durability::Cached)
-    }
-
-    /// The saved tree and its generation; `None` when there is none for this workspace.
-    pub fn load(path: &Path, workspace: &Path) -> Option<(Tree, String)> {
-        let content = std::fs::read(path).ok()?;
-        let mut input = Reader(content.strip_prefix(MAGIC)?);
-        let checksum = ObjectId::from_bytes(input.array()?);
-        if ObjectId::of(input.0) != checksum
-            || input.bytes()? != workspace.as_os_str().as_encoded_bytes()
-        {
-            return None;
-        }
-        let generation = std::str::from_utf8(input.bytes()?).ok()?.to_owned();
-        let mut tree = Tree::default();
-        while !input.is_empty() {
-            let path = RelPath::parse(input.bytes()?)?;
-            let node = ObjectId::from_bytes(input.array()?);
-            let count = input.u32()?;
-            let records = (0..count).map(|_| Record::decode(&mut input));
-            let records = records.collect::<Option<Vec<Record>>>()?;
-            tree.dirs
-                .insert(path, Arc::new(DirRecord { node, records }));
-        }
-        Some((tree, generation))
-    }
-
     /// Whether both scans found the same files with the same stat data.
     pub fn is_same_as(&self, other: &Tree) -> bool {
         let is_known = |(path, dir): (&RelPath, &Arc<DirRecord>)| {
@@ -137,52 +94,13 @@ impl Tree {
     }
 }
 
-impl Record {
-    fn encode(&self, out: &mut Writer) {
-        out.bytes(&self.name);
-        self.item.encode(out);
-        out.u8(u8::from(self.settled));
-        out.u64(self.stat.size);
-        out.u64(self.stat.inode);
-        out.u32(self.stat.mode);
-        for time in [self.stat.modified, self.stat.changed] {
-            out.u64(time.seconds as u64);
-            out.u32(time.nanos);
-        }
-    }
-
-    fn decode(input: &mut Reader<'_>) -> Option<Record> {
-        let name = input.bytes()?.to_vec();
-        let item = Item::decode(input)?;
-        let settled = input.u8()? == 1;
-        let (size, inode, mode) = (input.u64()?, input.u64()?, input.u32()?);
-        let mut time = || {
-            Some(Time {
-                seconds: input.u64()? as i64,
-                nanos: input.u32()?,
-            })
-        };
-        let (modified, changed) = (time()?, time()?);
-        Some(Record {
-            name,
-            item,
-            stat: Stat {
-                size,
-                modified,
-                changed,
-                inode,
-                mode,
-            },
-            settled,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::node::{Mode, Reason};
+    use crate::engine::stat::Time;
     use pi_ext_e2e::TempDir;
+    use std::path::Path;
 
     fn sample() -> Tree {
         let id = ObjectId::of(b"x");

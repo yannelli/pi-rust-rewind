@@ -3,7 +3,10 @@
 use std::fs::File;
 use std::io::{self, Read, Seek};
 
-use super::{CopyError, Hasher, ObjectId, PIECE, SMALL, Store, read_piece, size_changed};
+use super::read::Input;
+use super::{
+    CopyError, Hasher, ObjectId, PIECE, SMALL, Store, copy_and_hash, read_piece, size_changed,
+};
 
 impl Store {
     /// `previous` is a hint, never proof that the file or its stored copy is unchanged.
@@ -18,7 +21,23 @@ impl Store {
             && let Some(id) = previous
         {
             let path = self.path(&id);
-            if self.has(&path, Some(size)).map_err(CopyError::Store)?
+            if self.batch.is_some()
+                && self
+                    .member(&mut Input::default(), &id, true)
+                    .map_err(CopyError::Store)?
+                    .is_some_and(|hit| hit.entry.size == size)
+            {
+                buffer.resize(PIECE, 0);
+                let mut bounded = source.take(size + 1);
+                let (actual, count) = copy_and_hash(&mut bounded, &mut io::sink(), buffer)?;
+                if count != size {
+                    return Err(CopyError::Source(size_changed()));
+                }
+                if actual == id {
+                    return Ok(id);
+                }
+                source.rewind().map_err(CopyError::Source)?;
+            } else if self.has(&path, Some(size)).map_err(CopyError::Store)?
                 && let Ok(mut stored) = File::open(path)
             {
                 buffer.resize(PIECE, 0);

@@ -68,7 +68,18 @@ impl Entries<'_> {
 }
 
 impl Scan<'_> {
-    pub fn run(&self) -> io::Result<Tree> {
+    pub fn run(self) -> io::Result<Tree> {
+        let batch = self.store.scan_batch();
+        let tree = Scan {
+            store: &batch,
+            ..self
+        }
+        .collect()?;
+        batch.publish().map_err(store_failed)?;
+        Ok(tree)
+    }
+
+    fn collect(&self) -> io::Result<Tree> {
         let first = Job {
             path: RelPath::default(),
             rules: self.rules.outer(),
@@ -81,6 +92,12 @@ impl Scan<'_> {
             .unwrap_or_else(PoisonError::into_inner);
         let visits = pool::walk(first, |job, added| self.visit(job, added, &applied));
         let mut visits = visits.into_iter().collect::<io::Result<Vec<Visit<'_>>>>()?;
+        let entries = visits
+            .iter()
+            .filter_map(|v| v.result.as_ref().ok())
+            .map(|entries| entries.records.len())
+            .sum();
+        self.store.listed(entries);
         self.copy_files(&mut visits)?;
         applied.clear();
         self.build(visits, &mut applied)

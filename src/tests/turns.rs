@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::engine::id::ObjectId;
+use crate::engine::node::Item;
+use crate::engine::path::RelPath;
 use crate::engine::rules::Coverage;
-use crate::engine::{Engine, scans_dir};
+use crate::engine::store::Store;
+use crate::engine::{Engine, SavedTree, scans_dir};
 
 fn budget(seconds: f64) -> impl FnOnce(&mut Pi) {
     move |pi| {
@@ -233,13 +236,21 @@ async fn shutdown_saves_the_last_scan_after_a_burst_of_edits() {
     for content in ["one", "two", "three"] {
         pi.turn(content, |pi| pi.write("a", content)).await;
     }
-    assert_eq!(pi.turns().len(), 3);
+    let turns = pi.turns();
+    assert_eq!(turns.len(), 3);
     pi.event("session_shutdown", json!({ "reason": "quit" }))
         .await;
     let work = pi.path("").canonicalize().unwrap();
-    let cache = fs::read(scans_dir(&pi.store()).join(workspace::key(&work))).unwrap();
-    let latest = ObjectId::of(b"three");
-    assert!(cache.windows(32).any(|id| id == latest.as_bytes()));
+    let cache = scans_dir(&pi.store()).join(workspace::key(&work));
+    let store = Store::open(pi.store()).unwrap();
+    let (tree, _) = SavedTree::load_from(&cache, &work, &store).unwrap();
+    let root = &tree.dirs[&RelPath::default()];
+    assert_eq!(turns[2]["after"], json!(root.node));
+    let Item::File { id, .. } = root.get(b"a").unwrap().item else {
+        panic!("the saved scan must contain a regular file a");
+    };
+    assert_eq!(id, ObjectId::of(b"three"));
+    assert_eq!(store.read(&id).unwrap(), b"three");
     pi.finish().await;
 }
 
