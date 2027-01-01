@@ -192,6 +192,7 @@ cargo test --lib --features portable-dir                    # the Windows file a
 PI_REWIND_TEST_SEEDS=500 cargo test --release random        # more random restores
 cargo build --release --locked
 python3 scripts/bench.py target/release/pi-rust-rewind --rewind
+cargo about generate --locked --fail -c about.toml about.hbs -o THIRD-PARTY-LICENSES.md  # after a dependency change
 ```
 
 The benchmark uses a temporary Git project with 20,000 files. `--rewind` also checks restore and undo, opens a second project in the same store, lists 1,000 repeated prompts and rescans a recent 16 MiB file. On Windows use `python` and `target/release/pi-rust-rewind.exe`.
@@ -204,4 +205,4 @@ To compare locally, add `--baseline /path/to/earlier/build`. For Linux, macOS an
 
 [GPL-3.0-or-later](LICENSE).
 
-The `/rewind` command and its settings follow [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind) by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. Version 0.6.0 of this repository was a Rust port of it. Version 0.7.0 has a new engine that was written from [DESIGN.md](DESIGN.md). [NOTICE](NOTICE) has the copyright holders.
+The `/rewind` command and its settings follow [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind) by [ayu](https://github.com/ayu-exorcist) and the [oh-my-pi](https://github.com/ayu-exorcist/oh-my-pi) contributors. Version 0.6.0 of this repository was a Rust port of it. Version 0.7.0 has a new engine that was written from [DESIGN.md](DESIGN.md). [NOTICE](NOTICE) has the copyright holders. [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) has the licenses of the Rust crates in the binary.
