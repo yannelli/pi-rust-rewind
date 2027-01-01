@@ -69,6 +69,13 @@ jobs:
       - name: Test benchmark accounting
         if: runner.os == 'Linux' && inputs.baseline == ''
         run: python3 -m unittest benchmarks.test_benchmarks
+      # Release archives ship this file, so it must match Cargo.lock (about.toml, about.hbs).
+      - name: Check THIRD-PARTY-LICENSES.md
+        if: runner.os == 'Linux' && inputs.baseline == ''
+        run: |
+          cargo install --locked cargo-about --version 0.9.3 --features cli
+          cargo about generate --locked --fail -c about.toml about.hbs -o THIRD-PARTY-LICENSES.md
+          git diff --exit-code THIRD-PARTY-LICENSES.md
       # The file access that Windows uses, with the tests that need Unix.
       - if: runner.os == 'Linux' && inputs.baseline == ''
         run: cargo test --locked --no-fail-fast --lib --features portable-dir
