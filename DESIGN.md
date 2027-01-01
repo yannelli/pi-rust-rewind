@@ -13,7 +13,7 @@
 
 - **Workspace**: the session's cwd. All paths are relative to its canonical path.
 - **Store**: `<agentDir>/ext/rewind/store/`, shared by all sessions and workspaces.
-- **Object**: an immutable file in the store, named by the SHA-256 of its content.
+- **Object**: immutable bytes identified by their SHA-256. A loose file, a packed record or a list of shared regions can represent the same object.
 - **Snapshot**: the id of the root directory node of a workspace at one moment.
 - **Covered** path: a file, symlink, or directory that a snapshot records. Everything else is **uncovered**.
 
@@ -24,13 +24,13 @@
 - A node also lists the topmost uncovered paths directly below it, with a reason (excluded, nested repository, too large, unreadable, special file). Restores need them.
 - Names are bytes on Unix. A name that is not UTF-8 survives a round trip, also in the JSON files of the store, which write such bytes as `%XX`. On Windows, a name that is not valid Unicode is uncovered.
 - Scanning stats every covered candidate. Reusing a file without hashing it requires a settled cache record with matching metadata: size, mtime in nanoseconds, and on Unix also ctime, inode, and mode. A cached entry is not trusted when its mtime or ctime is less than 2 seconds before the scan that recorded it, or after it, because a later write can leave the same stat data.
-- A scan sorts each directory once and reuses its records until something changes. A covered file or link can skip another rule match only in the same session, with unchanged metadata, the same inclusion state and the same ignore rules all the way to the root. A scan loaded from disk has no saved rule decisions.
-- Files up to 1 MiB are hashed in memory. Larger files stream to a temporary file in the store as they are hashed. If the metadata matches but is too recent to trust, the scan can instead hash the file while comparing it byte for byte with its stored copy. A mismatch starts a fresh copy from the beginning. The scan stats again after the copy. When the file changed meanwhile, it copies it again, at most 3 times, then records it as unreadable. A file whose content has another size than its stat data counts as changed.
+- A scan sorts each directory once and reuses its records until something changes. On Linux a repeat listing reads names into one buffer and sorts slices of it. A byte-for-byte match lets the scan reuse the names, not skip any stat checks. A covered file or link can skip another rule match only in the same session, with unchanged metadata, the same inclusion state and the same ignore rules all the way to the root. A scan loaded from disk has no saved rule decisions.
+- Files up to 1 MiB are hashed in memory. Larger files stream through a bounded buffer. The scan hashes every byte of an unsettled file even when its metadata matches. After a copy it checks both the open file and the path again. When the file changed meanwhile, it copies it again, at most 3 times, then records it as unreadable. A file whose content has another size than its stat data counts as changed.
 - A path that goes away between the listing and the stat is recorded as unreadable, and a directory whose stat data changes during its listing is listed again. A snapshot that misses a file for this reason would let a restore delete it.
 - Scanning and hashing use up to 8 threads. No subprocess runs for a scan.
-- Objects are written once and never changed. Two pi processes may write the same object at the same time. An object with a wrong size, which a power failure can leave, is written again.
-- The scan cache is one file per workspace in `store/scans/`, with a checksum. The warm-up and first successful snapshot save it if it changed. Later snapshots refresh it at most once a minute. Shutdown uses the time left in the checkpoint budget for a final save. Only this cache can lag behind. A crash can mean more work on the next scan, not a lost checkpoint.
-- `store/id` changes when objects are removed. At the start of a session and on a change of this id, the scan checks the objects named in this workspace's cache. Unix checks those paths directly. Windows reads at most eight directory entries per requested object in each shard before checking the remaining paths directly. A missing or truncated file object forces another copy. The old record stays until the scan can tell whether the file itself was deleted.
+- Objects are immutable. A scan can reuse loose objects from v0.7.0 and packed objects from other sessions. A missing or truncated copy cannot satisfy a cache hit on reopen.
+- The scan cache is one file per workspace in `store/scans/`, with a checksum. Version 2 stores directory paths and node IDs followed by differences between consecutive stat records. Names and content IDs come from the verified directory nodes. Invalid metadata or a missing node invalidates the cache. Version 1 remains readable. The warm-up and first successful snapshot save it if it changed. Later snapshots refresh it at most once a minute. Shutdown uses the time left in the checkpoint budget for a final save. Only this cache can lag behind. A crash can mean more work on the next scan, not a lost checkpoint.
+- `store/id` changes when objects are removed. A new session, a generation change or an invalidated pack makes the scan check the objects in this workspace's cache. For a packed file it checks the index and any referenced regions. For loose objects Unix checks the paths directly. Windows reads at most eight directory entries per requested object in each shard before checking the remaining paths directly. The old record stays until the scan can tell whether the file itself was deleted.
 
 ### What is covered
 
@@ -186,7 +186,9 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 
 | Path in the store | Content |
 | --- | --- |
-| `objects/ab/cdef…` | Objects |
+| `objects/ab/cdef…` | Loose objects, including v0.7.0 checkpoints |
+| `packs/*.pack` | Immutable data and its index |
+| `packs.lock` | Serializes pack publication between writers |
 | `id` | Changes when objects are removed |
 | `lock` | Snapshots and restores share it, cleanup owns it |
 | `scans/<workspace>` | The scan cache |
@@ -204,6 +206,18 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 - Cleanup gives up when it cannot get the lock at once, and ends early when a snapshot of the same process needs the store. A list or journal that it cannot read ends it, because it could name any object. A list that stays unreadable for 7 days is removed.
 - Locks are `std::fs::File` locks. On a file system without locks, snapshots go on and cleanup does not run.
 
+### Packed objects
+
+A file keeps the same SHA-256 ID whether stored loose, compressed or split into regions. Small objects use raw bytes or independent compressed blocks, whichever is shorter. A block expands to at most 1 MiB. Its instructions copy a literal run or refer to bytes already decoded in that block.
+
+Files over 1 MiB split into regions of 16–128 KiB, except for a possible shorter tail. Each cut depends on nearby bytes, not the distance from the start of the file. Inserting a line can shift a later region without changing its ID. The large-file record contains an ordered list of region IDs and a checksum of the list. The reader verifies each region and checks the size and SHA-256 of the reassembled file. A region cannot name another list. Files too large for the worst-case list (just under 32 GiB of input) stream to loose objects if the configured limit allows them.
+
+A pack holds at most 64 MiB of payloads and 65,536 entries. It starts with `RWPCK001`. Payloads precede a sorted index of 49-byte entries: content ID, absolute offset, stored length, original length and representation. The footer contains the entry count and SHA-256 of the index. Larger indexes have a separate checked membership filter. A bad filter cannot make an object disappear. There is no second on-disk catalog to commit. A writer syncs a private temporary file before renaming it into the pack directory. A snapshot cannot be recorded until all its packs have been published.
+
+Projects share the pack directory. Readers can use a newly published pack without restarting. The first packed write in a scan takes a separate writer lock and checks for concurrent publications. Scans with fewer than eight entries and no existing packs can still use loose files for small objects. Pack names contain the file modification time and a random ID. A changed timestamp prompts revalidation rather than rejecting a copy restored from backup.
+
+Daily cleanup marks file regions as well as directory and file objects. It keeps regions referenced by new packs even if no session names those packs yet. Under the exclusive lock, cleanup can merge older small packs and rewrite a partially live pack. It verifies live payloads and publishes their replacements before retiring old files. A missing root or an unreadable index stops reclamation rather than guessing what a snapshot needs.
+
 ## Tests
 
 - `src/engine/tests/`: the engine on real files. `random.rs` compares random edits, snapshots, and restores with full copies. `kills.rs` ends a restore at each step, also in a real process, and recovers it both ways. `swaps.rs` swaps directories for symlinks. `aliases.rs` plays a file system that ignores case.
@@ -212,6 +226,62 @@ Releases before 0.7.0 wrote session entries with the custom type `pi-checkpoint`
 - The feature `portable-dir` runs the engine tests on the file access that Windows uses.
 
 ## Cost
+
+The [extension comparison](benchmarks/README.md) measures retained disk space and complete turns. The tests below measure the engine separately.
+
+### Compact checkpoint costs
+
+These median waits are for the extension protocol alone on Linux ARM64, with 20,000 files and six rounds alternating the order of the builds. Both executables were built locally with Rust 1.98.1 for `aarch64-unknown-linux-musl`, the Linux ARM64 marketplace target. The [full-turn comparison](benchmarks/README.md#compact-checkpoints) uses the published v0.7.0 binary, two real hosts and different edits. The older release measurements below used native GNU builds of the engine.
+
+| Wait in ms | v0.7.0 | Compact |
+| --- | ---: | ---: |
+| First tool, empty store | 180.2 | 130.7 |
+| First tool after 1.5 s of background scanning | 87.0 | 61.0 |
+| First tool in a later session | 66.6 | 57.7 |
+| Tool on a later turn | 19.8 | 3.3 |
+| End of a turn with changes | 27.1 | 14.1 |
+| End of an unchanged turn | 19.7 | 3.1 |
+| Read-only turn | 0.2 | 0.2 |
+| Restore with preview | 67.9 | 29.4 |
+| Undo with preview | 73.4 | 33.8 |
+| Reopen a one-file project sharing the store | 6.5 | 5.8 |
+| List 1,000 repeated prompts | 9.7 | 9.7 |
+| Tool with an unsettled 16 MiB file | 16.6 | 10.5 |
+
+The store's regular files occupied 109.3 MiB on v0.7.0 and 2.5 MiB with packs after two sessions. The median later tool wait fell, but the longest observed wait rose from 21.8 to 27.5 ms. The longest end of a changed turn rose from 31.7 to 37.5 ms.
+
+The [25-edit test](benchmarks/edits.py) starts a fresh process after import. Over four alternating rounds, GNU `time` measured these medians through normal shutdown:
+
+| Resource | v0.7.0 | Compact |
+| --- | ---: | ---: |
+| Peak RSS | 8.66 MiB | 7.52 MiB |
+| User + system CPU time | 7.33 s | 1.87 s |
+| Filesystem output | 2.63 MiB | 0.53 MiB |
+
+The [longer run](benchmarks/history.py) used 4,000 files and five sessions before daily cleanup. Each row shows one ten-edit session. The first wait includes starting that session's first snapshot and finishing the turn. Later waits are the median of the next nine turns. The test restores the last edit and undoes the restore before measuring the store.
+
+| Edits so far | Build | First ms | Later ms | Files | Disk MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | v0.7.0 | 54.9 | 15.0 | 4,090 | 22.83 |
+| 10 | Compact | 57.2 | 12.7 | 20 | 0.60 |
+| 110 | v0.7.0 | 28.3 | 14.6 | 4,492 | 24.80 |
+| 110 | Compact | 30.5 | 13.4 | 122 | 1.40 |
+| 220 | v0.7.0 | 28.0 | 14.7 | 4,934 | 26.97 |
+| 220 | Compact | 32.7 | 14.8 | 234 | 2.29 |
+
+To reproduce, build v0.7.0 and the compact revision separately with `cargo build --release --locked --target aarch64-unknown-linux-musl`. Save the two executables as `$baseline` and `$candidate`, then run from the compact checkout:
+
+```sh
+python3 scripts/bench.py "$candidate" --baseline "$baseline" --rewind --files 20000 --rounds 6
+python3 -m benchmarks.edits "$baseline" "$candidate" --files 20000 --rounds 4
+python3 -m benchmarks.history "$baseline" "$candidate"
+```
+
+### Scan cache
+
+On a 20,000-file fixture, the v2 cache took 128,345 bytes instead of 1,887,488. The median save fell from 2.58 to 0.55 ms and load from 2.15 to 0.90 ms. These are seven alternating samples on Linux ARM64 using the native GNU release build, not full session starts. Both representations must decode to identical directory records and reopen to the same snapshot. Run `cargo test --release measure_scan_cache -- --ignored --nocapture`.
+
+### v0.7.0 release measurements
 
 These are median waits in milliseconds on Linux ARM64 (16 cores, ext4). The benchmark creates a temporary Git project with 20,000 files occupying 105.7 MiB. It drives the extension over RPC without a model. Restore and undo include the preview, with immediate answers to dialogs. The benchmark checks the resulting bytes.
 
@@ -235,10 +305,11 @@ Run `cargo build --release --locked` at each revision. Use the same [benchmark](
 ```sh
 python3 scripts/bench.py /path/to/engine --baseline /path/to/earlier --rewind --files 20000 --rounds 6
 python3 scripts/bench.py /path/to/v0.6.0 --files 20000 --rounds 3 -- rewind
+python3 -m benchmarks.edits /path/to/earlier /path/to/engine   # Linux, GNU time
 ```
 
 The first scan still has to read every covered file. After the background scan, files created within the two-second timestamp window still need a full hash. The first two rows vary with disk load and file age.
 
-The store after two sessions occupied 161.4 MiB on v0.6.0 and 109.3 MiB on both engine builds. The optimized Linux ARM64 binary grew by 64 KiB.
+Counting blocks allocated to regular files, the store after two sessions occupied 161.4 MiB on v0.6.0 and 109.3 MiB on both engine builds. The optimized Linux ARM64 binary grew by 64 KiB. The [comparison with other extensions](benchmarks/README.md) also counts directories and growth in the project’s `.git`, and uses a different sequence of edits.
 
 For a separate write test, start a new session after importing the project, append one line to each of 25 different files in separate turns, then shut down normally. GNU `time` measured the extension process including shutdown, not workspace creation. Over four alternating rounds, median peak RSS fell from 45.5 to 17.1 MiB and filesystem output from 46.0 to 2.6 MiB (512-byte blocks). These are writes charged to the process, not physical disk traffic.

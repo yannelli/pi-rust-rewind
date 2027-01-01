@@ -14,6 +14,7 @@
   <a href="#what-it-covers">What it covers</a> ·
   <a href="#settings">Settings</a> ·
   <a href="#faq">FAQ</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="LICENSE">GPL-3.0-or-later</a>
 </p>
 
@@ -94,7 +95,9 @@ There are no file checkpoints in your home directory, in a directory above it, i
 
 ## Storage
 
-Snapshots are in `<agentDir>/ext/rewind/store`, for all sessions and projects. Equal files are stored once. Only your user can read the directory. It holds copies of your files, also of files that you delete later.
+Snapshots live in `<agentDir>/ext/rewind/store`. Sessions and projects share identical content. The directory is private to your user and keeps copies of files you later delete.
+
+Rewind groups new objects in indexed files called packs. It compresses data only when the result is smaller. For files over 1 MiB, it can reuse unchanged regions after an edit, even when an insertion moves them. Restores check the original file’s SHA-256 before replacing anything.
 
 Once a day, a cleanup removes what no session uses. The checkpoints of a session go away 7 days after its session file. To remove all checkpoints, quit pi and delete the directory.
 
@@ -106,6 +109,8 @@ Once a day, a cleanup removes what no session uses. The checkpoints of a session
 - A change during a restore is noticed on Linux and macOS until the moment a file is replaced. On Windows and on file systems without an atomic exchange, a change in the last microseconds before that is lost.
 
 ## Checkpoints of older releases
+
+Rewind v0.8.0 reads v0.7.0 checkpoints without a migration. Older binaries cannot read new packed checkpoints. Update all pi clients that share an agent directory before making new checkpoints.
 
 Releases before 0.7.0 kept checkpoints in git repositories in `<agentDir>/ext/rewind/sessions`. They appear in `/rewind` like new ones as long as git is installed and the repository exists. The extension reads these repositories and does not write to them. The cleanup removes a repository when it found no session for it for 90 days and nothing in it was modified for 90 days. When it cannot read a place where sessions can be, it removes none and the 90 days start again.
 
@@ -144,6 +149,39 @@ On your computer, in `~/.pi/agent/ext/rewind`. Nothing is uploaded.
 ### Does it work with the original pi?
 
 No. This extension is for pi-rust. For pi, use [`@ayulab/pi-rewind`](https://www.npmjs.com/package/@ayulab/pi-rewind).
+
+## Benchmarks
+
+### Compact checkpoints
+
+On a synthetic 20,000-file Git checkout, the compact build used **97.7% less disk** than v0.7.0. It kept 20 files after ten edits instead of 20,250. Tduyng reused the project's Git objects and still needed less additional space.
+
+| Linux ARM64 · 10 edits | First turn | Reopen | Later turns | Extra disk | Files added |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rewind · v0.8.0 | 126.7 ms | **77.4 ms** | **21.9 ms** | 2.55 MiB | **20** |
+| Rewind · v0.7.0 | 195.1 ms | 102.5 ms | 50.6 ms | 112.36 MiB | 20,250 |
+| @tduyng/pi-rewind 0.0.7 | **100.7 ms** | 109.9 ms | 84.5 ms | **0.38 MiB** | 74 |
+
+The compact build had shorter later turns than Tduyng in all seven workloads. It used less disk in four: untracked source, text, binary appends and binary insertions. Compared with v0.7.0, it saved space in every case, but later turns on the two source trees and three large files took 4–9 ms longer.
+
+These are medians over three rounds with two sessions each. They include the host, a local scripted model and a shell edit. Rewind ran on pi-rust and Tduyng on upstream pi. See [all seven workloads and raw data](benchmarks/README.md#compact-checkpoints), the [published extensions including Ayulab](benchmarks/README.md#turn-times) and [restore, memory and write costs](DESIGN.md#compact-checkpoint-costs).
+
+### v0.7.0 performance gains
+
+These earlier tests timed Rewind directly on Linux ARM64 with 20,000 files. The first row compares releases. The other rows compare the v0.7.0 engine before and after optimization.
+
+| Measurement | Baseline | Before | Optimized |
+| --- | --- | ---: | ---: |
+| First tool in a later session | v0.6.0 | 2,365 ms | **21 ms** |
+| Later tool wait | [Earlier engine][earlier] | 9.3 ms | **3.1 ms** |
+| Restore with preview | [Earlier engine][earlier] | 44.4 ms | **33.5 ms** |
+| List 1,000 repeated prompts | [Earlier engine][earlier] | 326 ms | **7.7 ms** |
+| Peak memory over 25 edits | [Earlier engine][earlier] | 45.5 MiB | **17.1 MiB** |
+| Filesystem output over 25 edits | [Earlier engine][earlier] | 46.0 MiB | **2.6 MiB** |
+
+[earlier]: https://github.com/yannelli/pi-rust-rewind/commit/8624d23
+
+The optimization pass reduced writes but left the store at 109.3 MiB in [this test](DESIGN.md#cost). [Linux, macOS and Windows runs](https://github.com/yannelli/pi-rust-rewind/pull/1) also showed faster restores and prompt selection. Cold imports, later tool waits and undo varied by platform.
 
 ## Development
 

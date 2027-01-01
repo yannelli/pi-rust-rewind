@@ -94,6 +94,7 @@ impl Cleanup<'_> {
     }
 
     fn clean(&self) -> io::Result<Cleaned> {
+        self.store.refresh_packs()?;
         let mut cleaned = Cleaned::default();
         let mut roots = self.journal_roots()?;
         let mut workspaces = HashSet::new();
@@ -108,8 +109,10 @@ impl Cleanup<'_> {
                 None => cleaned.lists += 1,
             }
         }
-        if let Some(used) = self.reachable(roots)? {
-            cleaned.objects = self.sweep(&used)?;
+        if let Some(mut used) = self.reachable(roots)?
+            && let Some(packed) = self.store.reclaim(&mut used, self.now, self.stop)?
+        {
+            cleaned.objects = packed + self.sweep(&used)?;
         }
         self.remove_old_scans(&workspaces)?;
         Ok(cleaned)
@@ -163,6 +166,7 @@ impl Cleanup<'_> {
     /// Every object that the snapshots need. `None` when it was stopped.
     fn reachable(&self, roots: BTreeSet<ObjectId>) -> io::Result<Option<HashSet<ObjectId>>> {
         let mut seen: HashSet<ObjectId> = roots.iter().copied().collect();
+        let mut directories = seen.clone();
         let mut nodes: Vec<ObjectId> = roots.into_iter().collect();
         while let Some(id) = nodes.pop() {
             if self.stop.load(Ordering::Relaxed) {
@@ -170,13 +174,15 @@ impl Cleanup<'_> {
             }
             let node = match self.store.read_node(&id) {
                 Ok(node) => node,
-                // No restore can use this snapshot any more.
-                Err(ObjectError::Missing(_) | ObjectError::Damaged(_)) => continue,
+                // A lost node could name any object, including a recipe in another pack.
+                Err(ObjectError::Missing(_) | ObjectError::Damaged(_)) => return Ok(None),
                 Err(ObjectError::Io(err)) => return Err(err),
             };
             for (_, item) in node.entries() {
-                let is_new = item.id().is_some_and(|id| seen.insert(id));
-                if let (true, Item::Dir { id, .. }) = (is_new, item) {
+                seen.extend(item.id());
+                if let Item::Dir { id, .. } = item
+                    && directories.insert(*id)
+                {
                     nodes.push(*id);
                 }
             }

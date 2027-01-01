@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.0] - 2027-01-01
+
+- New checkpoints group small files into packs and share unchanged regions of large files. Existing checkpoints stay in place.
+- The scan cache stores directory IDs instead of repeating each filename and file ID. On Linux, repeat scans also allocate fewer buffers.
+- On a [20,000-file Linux ARM64 checkout](benchmarks/README.md#compact-checkpoints), ten edits used 2.55 MiB instead of 112.36 MiB. Later turns took 21.9 ms instead of 50.6 ms. Small source trees and single large files took 4–9 ms longer per later turn.
+- [Comparison tools and raw results](benchmarks/README.md) cover Rewind, Ayulab and Tduyng.
+
+**Upgrade:** No migration is needed. Older versions cannot read packed checkpoints. Update all pi clients that share an agent directory before making new checkpoints.
+
 ## [0.7.0] - 2026-12-31
 
 A new engine for checkpoints and restores.

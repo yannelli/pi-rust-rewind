@@ -1,14 +1,18 @@
 //! The first step of a scan: directories, stat data, and the exclude rules.
 
+#[cfg(test)]
+mod tests;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
 use super::{Entries, Job, Scan, Visit, context, store_failed, uncovered};
-use crate::engine::dir::{Dir, Kind, Listing, Meta};
+use crate::engine::dir::{Dir, Kind, Meta};
+use crate::engine::ignore_files::IGNORE_FILES;
 use crate::engine::node::{Item, Mode, Reason};
-use crate::engine::path::{RelPath, is_dot_git};
+use crate::engine::path::{Name, RelPath, is_dot_git};
 use crate::engine::rules::{Applied, Verdict, is_tagged_cache};
 use crate::engine::tree::{DirRecord, Record};
 
@@ -24,11 +28,17 @@ impl Scan<'_> {
         applied: &HashMap<RelPath, Applied>,
     ) -> io::Result<Visit<'_>> {
         let result = match self.list(&job) {
-            Ok((dir, listing)) => {
+            Ok((dir, mut entries)) => {
+                let ignore_files: Vec<Name> = entries
+                    .names()
+                    .filter(|name| IGNORE_FILES.contains(name))
+                    .map(Name::from)
+                    .collect();
                 job.rules =
                     self.rules
-                        .enter(job.rules, &dir, &job.path, &listing.names, self.started);
-                Ok(self.entries(&job, &dir, listing, added, applied.get(&job.path))?)
+                        .enter(job.rules, &dir, &job.path, &ignore_files, self.started);
+                self.inspect(&job, &dir, &mut entries, added, applied.get(&job.path))?;
+                Ok(entries)
             }
             Err(ListError::Io(err)) if job.path.is_root() => {
                 return Err(context("cannot read the workspace", err));
@@ -39,34 +49,33 @@ impl Scan<'_> {
         Ok(Visit { job, result })
     }
 
-    fn list(&self, job: &Job) -> Result<(Dir, Listing), ListError> {
+    fn list(&self, job: &Job) -> Result<(Dir, Entries<'_>), ListError> {
         let dir = self.root.open_below(&job.path)?;
-        let mut listing = list_settled(&dir)?;
+        let known = self.known.dirs.get(&job.path).map(Arc::as_ref);
+        let entries = Entries::list(&dir, known)?;
         if !job.path.is_root() {
-            if listing.names.iter().any(|name| is_dot_git(name)) {
+            if entries.names().any(is_dot_git) {
                 return Err(ListError::Uncovered(Reason::NestedRepository));
             }
-            if listing.names.iter().any(|name| name == b"CACHEDIR.TAG") && is_tagged_cache(&dir) {
+            if entries.names().any(|name| name == b"CACHEDIR.TAG") && is_tagged_cache(&dir) {
                 return Err(ListError::Uncovered(Reason::Excluded));
             }
         }
-        listing.names.sort_unstable();
-        Ok((dir, listing))
+        Ok((dir, entries))
     }
 
-    fn entries(
+    fn inspect(
         &self,
         job: &Job,
         dir: &Dir,
-        listing: Listing,
+        entries: &mut Entries<'_>,
         added: &mut Vec<Job>,
         applied: Option<&Applied>,
-    ) -> io::Result<Entries<'_>> {
+    ) -> io::Result<()> {
         let known = self.known.dirs.get(&job.path);
         let checked = applied
             .zip(known)
             .is_some_and(|(previous, dir)| previous.matches(dir, &job.rules, job.only_included));
-        let mut entries = Entries::new(listing, known.map(Arc::as_ref));
         for at in 0..entries.records.len() {
             let record = &entries.records[at];
             let name = &record.name;
@@ -109,7 +118,7 @@ impl Scan<'_> {
                 }
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     pub(super) fn is_too_large(&self, meta: &Meta) -> bool {
@@ -144,31 +153,51 @@ fn reusable(record: &Record, meta: &Meta) -> bool {
 }
 
 impl<'a> Entries<'a> {
-    fn new(listing: Listing, known: Option<&'a DirRecord>) -> Self {
-        let Listing {
-            mut names,
-            unusable,
-        } = listing;
+    fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.records.iter().map(|record| record.name.as_slice())
+    }
+
+    fn list(dir: &Dir, known: Option<&'a DirRecord>) -> io::Result<Self> {
+        #[cfg(all(target_os = "linux", not(feature = "portable-dir")))]
+        if let Some(previous) = known {
+            let bytes = list_settled(dir, Dir::list_packed)?;
+            let mut names = Vec::with_capacity(previous.records.len());
+            names.extend(
+                bytes
+                    .split(|&byte| byte == 0)
+                    .filter(|name| !name.is_empty()),
+            );
+            return Ok(Self::new(names, Vec::new(), known));
+        }
+        let listing = list_settled(dir, Dir::list)?;
+        Ok(Self::new(listing.names, listing.unusable, known))
+    }
+
+    fn new<N: AsRef<[u8]> + Into<Name> + Ord>(
+        mut names: Vec<N>,
+        unusable: Vec<Name>,
+        known: Option<&'a DirRecord>,
+    ) -> Self {
+        names.sort_unstable();
         let unchanged = known.filter(|dir| {
             dir.records.len() == names.len()
                 && dir
                     .records
                     .iter()
                     .zip(&names)
-                    .all(|(record, name)| record.name == *name)
+                    .all(|(record, name)| record.name == name.as_ref())
         });
         // Start from the old records, but still stat every name in the listing.
         let records = if let Some(dir) = unchanged {
             Cow::Borrowed(dir.records.as_slice())
         } else {
             names.dedup();
-            let records =
-                names
-                    .into_iter()
-                    .map(|name| match known.and_then(|dir| dir.get(&name)) {
-                        Some(previous) => Record { name, ..*previous },
-                        None => uncovered(name, Reason::Unreadable),
-                    });
+            let records = names.into_iter().map(Into::into).map(|name| {
+                match known.and_then(|dir| dir.get(&name)) {
+                    Some(previous) => Record { name, ..*previous },
+                    None => uncovered(name, Reason::Unreadable),
+                }
+            });
             Cow::Owned(records.collect())
         };
         Self {
@@ -182,16 +211,16 @@ impl<'a> Entries<'a> {
 
 /// Lists a directory again when it changed meanwhile: a file that is replaced during the listing
 /// can be missing from it.
-fn list_settled(dir: &Dir) -> io::Result<Listing> {
+fn list_settled<T>(dir: &Dir, mut list: impl FnMut(&Dir) -> io::Result<T>) -> io::Result<T> {
     let mut before = dir.own_meta()?;
-    let mut listing = dir.list()?;
+    let mut listing = list(dir)?;
     for _ in 1..ATTEMPTS {
         let after = dir.own_meta()?;
         if before == after {
             break;
         }
         before = after;
-        listing = dir.list()?;
+        listing = list(dir)?;
     }
     Ok(listing)
 }

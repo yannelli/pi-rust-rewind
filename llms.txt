@@ -8,13 +8,14 @@
 - `/tree`: moving to another point of the session can restore the files too (`rewind.restoreOnTree`: `ask`, `always`, or `never`; the default is `ask`).
 - Not in checkpoints: files that `.gitignore` ignores, dependencies and caches such as `node_modules`, nested Git repositories, and files above 256 MB. A restore leaves them unchanged.
 - Settings: `~/.pi/agent/ext/rewind.json`, and `.pi/ext/rewind.json` for one project.
-- Storage: local, in `~/.pi/agent/ext/rewind`.
+- Storage: local, in `~/.pi/agent/ext/rewind`. Rewind v0.8.0 reads older checkpoints. Clients sharing the same directory need v0.8.0 or later to read new packed checkpoints.
 - License: GPL-3.0-or-later. The command and its settings follow `@ayulab/pi-rewind` by ayu and the oh-my-pi contributors.
 
 ## Docs
 
 - [README](https://github.com/yannelli/pi-rust-rewind/blob/main/README.md): install, use, what it covers, settings, storage, limits, FAQ
 - [Design](https://github.com/yannelli/pi-rust-rewind/blob/main/DESIGN.md): snapshots, the store, and the rules for restores
+- [Benchmarks](https://github.com/yannelli/pi-rust-rewind/blob/main/benchmarks/README.md): turn times, disk usage and raw measurements
 - [Notice](https://github.com/yannelli/pi-rust-rewind/blob/main/NOTICE): copyright holders
 
 ## Related

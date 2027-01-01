@@ -69,7 +69,9 @@ fn large_files_and_equal_files() {
         world.write("large", [&large[..], b"!"].concat());
         world.remove("copy");
     });
-    assert!(world.object(&large).exists());
+    let id = ObjectId::of(&large);
+    assert!(world.engine.store.ids().unwrap().contains(&id));
+    assert_eq!(world.engine.store.read(&id).unwrap(), large);
 }
 
 #[test]

@@ -66,6 +66,9 @@ jobs:
           else
             "$python" scripts/bench.py "target/debug/$bin" --rewind --files 128 --rounds 1
           fi
+      - name: Test benchmark accounting
+        if: runner.os == 'Linux' && inputs.baseline == ''
+        run: python3 -m unittest benchmarks.test_benchmarks
       # The file access that Windows uses, with the tests that need Unix.
       - if: runner.os == 'Linux' && inputs.baseline == ''
         run: cargo test --locked --no-fail-fast --lib --features portable-dir

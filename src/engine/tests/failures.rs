@@ -150,8 +150,12 @@ mod unix {
         let engine = Engine::open(&dir.join("store"), &work, &coverage()).unwrap();
         let session = SessionKey::new(None, "child");
         let before = files_of(&work);
-        let error = engine.snapshot(&session).unwrap_err().to_string();
-        assert!(error.starts_with("cannot write to the store"), "{error}");
+        let error = engine.snapshot(&session).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
+        assert!(
+            error.to_string().starts_with("cannot write to the store"),
+            "{error}"
+        );
         fs::remove_file(work.join("large")).unwrap();
 
         // Now the store has room, but the workspace has none for the old file.
@@ -170,12 +174,24 @@ mod unix {
 
     #[test]
     fn a_full_disk_stops_snapshots_and_restores() {
+        // Distinct, incompressible data must still exhaust the per-file limit
+        // with compression and chunk deduplication enabled.
+        let data = |mut state: u64| {
+            let mut bytes = vec![0; 4 * MEGABYTE as usize];
+            for word in bytes.as_chunks_mut::<8>().0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                word.copy_from_slice(&state.to_le_bytes());
+            }
+            bytes
+        };
         let world = World::new();
         world.write("a", "one");
-        world.write("large", vec![7; 4 * MEGABYTE as usize]);
+        world.write("large", data(7));
         let snapshot = world.snapshot();
         world.write("a", "two");
-        world.write("large", vec![8; 4 * MEGABYTE as usize]);
+        world.write("large", data(8));
         let objects = world.engine.store.ids().unwrap().len();
         // The limit counts blocks of 512 or 1024 bytes. A write above it fails when the signal
         // is ignored.
@@ -195,7 +211,10 @@ mod unix {
         let temps = fs::read_dir(world.engine.store.objects_dir()).unwrap();
         let mut temps = temps.map(|entry| entry.unwrap().file_name());
         assert!(temps.all(|name| !name.to_string_lossy().starts_with('.')));
+        let mut packs = fs::read_dir(world.engine.store.root().join("packs")).unwrap();
+        assert!(packs.all(|p| !p.unwrap().file_name().to_string_lossy().starts_with('.')));
         world.restore(snapshot);
+        assert_eq!(fs::read(world.path("large")).unwrap(), data(7));
         assert_eq!(world.read("a"), "one");
     }
 }

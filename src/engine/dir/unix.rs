@@ -62,6 +62,24 @@ impl Dir {
         })
     }
 
+    /// Keep the NUL terminators so a scan can sort slices without allocating per name.
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn list_packed(&self) -> io::Result<Vec<u8>> {
+        // A cloned descriptor would share its directory offset with later listings.
+        let dir = self.open_dir(b".")?;
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
+        let mut entries = rustix::fs::RawDir::new(&dir.0, &mut buffer);
+        let mut names = Vec::with_capacity(1024);
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name != c"." && name != c".." {
+                names.extend_from_slice(name.to_bytes_with_nul());
+            }
+        }
+        Ok(names)
+    }
+
     /// `None` when nothing has this name.
     pub fn meta(&self, name: &[u8]) -> io::Result<Option<Meta>> {
         match rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
