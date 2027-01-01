@@ -41,15 +41,19 @@ REOPEN = "reopen a one-file project sharing the store"
 RECENT = "tool wait with an unsettled 16 MiB file"
 
 
-def make_workspace(root, files):
-    work = os.path.join(root, "work")
-    random.seed(1)
+def write_files(work, files):
+    rng = random.Random(1)
     for number in range(files):
         directory = f"{work}/src/m{number // 100}"
         os.makedirs(directory, exist_ok=True)
-        line = f"line {number} {int(random.random() * 1e9)}\n"
+        line = f"line {number} {int(rng.random() * 1e9)}\n"
         with open(f"{directory}/f{number}.txt", "w") as file:
-            file.write(line * random.randint(20, 300))
+            file.write(line * rng.randint(20, 300))
+
+
+def make_workspace(root, files):
+    work = os.path.join(root, "work")
+    write_files(work, files)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "i"]
