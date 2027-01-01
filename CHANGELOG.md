@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.1] - 2027-01-01
+
+- Release archives include `THIRD-PARTY-LICENSES.md` with the licenses of the Rust crates in the binary.
+- The extension runtime no longer starts Tokio's network, process and signal drivers. An idle process holds 3 file descriptors instead of 9.
+
 ## [0.8.0] - 2027-01-01
 
 - New checkpoints group small files into packs and share unchanged regions of large files. Existing checkpoints stay in place.
